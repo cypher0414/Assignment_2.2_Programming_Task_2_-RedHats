@@ -20,6 +20,8 @@ Conventions
 
 """
 
+from collections import deque
+
 import numpy as np
 
 from .utils import INTERPOLATIONS as _INTERPOLATIONS
@@ -1262,3 +1264,277 @@ class RunningStats:
         """
         self._check_fitted()
         return _finish(np.where(self.n_ > 0, self.max_, np.nan))
+
+__all__ += ["StreamingHistogram", "StreamStats"]
+
+
+def _as_chunk(data, name="data"):
+    arr = _as_float_array(data, name)
+    if arr.ndim > 2:
+        raise ValueError(f"{name} must be 1-D or 2-D, got shape {arr.shape}")
+    return (arr[:, None], 1) if arr.ndim == 1 else (arr, 2)
+
+
+class StreamingHistogram:
+    def __init__(self, bins=20, range=None, window=None):
+        if isinstance(bins, (bool, np.bool_)) or not isinstance(bins, (int, np.integer)):
+            raise TypeError(f"bins must be an integer, got {type(bins).__name__}")
+        if bins < 2:
+            raise ValueError(f"bins must be >= 2, got {bins}")
+        if range is not None:
+            lo, hi = (float(v) for v in range)
+            if not (np.isfinite(lo) and np.isfinite(hi) and lo < hi):
+                raise ValueError(f"range must be finite with low < high, got {range!r}")
+            range = (lo, hi)
+        elif bins % 2:
+            raise ValueError("bins must be even when range is None (bins are merged in pairs)")
+        if window is not None:
+            if isinstance(window, (bool, np.bool_)) or not isinstance(window, (int, np.integer)):
+                raise TypeError(f"window must be an integer or None, got {type(window).__name__}")
+            if window < 1:
+                raise ValueError(f"window must be >= 1, got {window}")
+            if range is None:
+                raise ValueError("a sliding window needs a fixed range")
+        self.bins = int(bins)
+        self.range = range
+        self.window = window
+        self.reset()
+
+    def reset(self):
+        self._ndim = None
+        self._counts = None
+        self._chunks = None if self.window is None else deque(maxlen=self.window)
+        self.lo_ = self.width_ = None
+        self.underflow_ = self.overflow_ = None
+        return self
+
+    def _init_columns(self, d):
+        self._counts = np.zeros((d, self.bins), dtype=np.int64)
+        self.underflow_ = np.zeros(d, dtype=np.int64)
+        self.overflow_ = np.zeros(d, dtype=np.int64)
+        if self.range is None:
+            self.lo_ = np.zeros(d)
+            self.width_ = np.zeros(d)
+        else:
+            lo, hi = self.range
+            self.lo_ = np.full(d, lo)
+            self.width_ = np.full(d, (hi - lo) / self.bins)
+
+    def _expand(self, col_min, col_max, has):
+        B = self.bins
+        fresh = has & (self.width_ == 0)
+        if fresh.any():
+            span = col_max[fresh] - col_min[fresh]
+            flat = span == 0
+            self.lo_[fresh] = np.where(flat, col_min[fresh] - 0.5, col_min[fresh])
+            self.width_[fresh] = np.where(flat, 1.0, span * (1.0 + 1e-9)) / B
+        while True:
+            hi = self.lo_ + self.width_ * B
+            right = has & (col_max > hi)
+            left = has & ~right & (col_min < self.lo_)
+            grow = right | left
+            if not grow.any():
+                return
+            merged = self._counts[grow].reshape(-1, B // 2, 2).sum(axis=2)
+            new = np.zeros((merged.shape[0], B), dtype=np.int64)
+            to_right = right[grow]
+            new[to_right, :B // 2] = merged[to_right]
+            new[~to_right, B // 2:] = merged[~to_right]
+            self._counts[grow] = new
+            self.lo_[left] = self.lo_[left] - self.width_[left] * B
+            self.width_[grow] *= 2.0
+
+    def update(self, data):
+        X, ndim = _as_chunk(data)
+        n, d = X.shape
+        if self._counts is None:
+            self._ndim = ndim
+            self._init_columns(d)
+        elif ndim != self._ndim or d != self._counts.shape[0]:
+            raise ValueError(
+                f"chunk has shape {np.shape(data)}, expected the same layout as the first chunk"
+            )
+        valid = ~np.isnan(X)
+        has = valid.any(axis=0)
+        if n == 0 or not has.any():
+            if self._chunks is not None:
+                self._chunks.append(np.zeros_like(self._counts))
+            return self
+        B = self.bins
+        if self.range is None:
+            col_min = np.where(valid, X, np.inf).min(axis=0)
+            col_max = np.where(valid, X, -np.inf).max(axis=0)
+            self._expand(col_min, col_max, has)
+        hi = self.lo_ + self.width_ * B
+        safe_width = np.where(self.width_ > 0, self.width_, 1.0)
+        with np.errstate(invalid="ignore"):
+            below = valid & (X < self.lo_)
+            above = valid & (X > hi)
+            inside = valid & ~below & ~above
+            idx = np.floor((np.where(inside, X, self.lo_) - self.lo_) / safe_width)
+        idx = np.clip(idx.astype(np.int64), 0, B - 1)
+        cols = np.broadcast_to(np.arange(d), X.shape)
+        flat = cols[inside] * B + idx[inside]
+        chunk_counts = np.bincount(flat, minlength=d * B).reshape(d, B).astype(np.int64)
+        self._counts += chunk_counts
+        self.underflow_ += below.sum(axis=0)
+        self.overflow_ += above.sum(axis=0)
+        if self._chunks is not None:
+            self._chunks.append(chunk_counts)
+        return self
+
+    partial_fit = update
+
+    def _check_fitted(self):
+        if self._counts is None:
+            raise RuntimeError("StreamingHistogram has seen no data; call update first")
+
+    @property
+    def counts_(self):
+        self._check_fitted()
+        if self._chunks is None:
+            counts = self._counts
+        else:
+            counts = np.zeros_like(self._counts)
+            for c in self._chunks:
+                counts += c
+        return counts[0].copy() if self._ndim == 1 else counts.copy()
+
+    @property
+    def edges_(self):
+        self._check_fitted()
+        edges = self.lo_[:, None] + self.width_[:, None] * np.arange(self.bins + 1)
+        return edges[0] if self._ndim == 1 else edges
+
+    def histogram(self, density=False):
+        counts, edges = self.counts_, self.edges_
+        if not density:
+            return counts, edges
+        widths = np.diff(edges, axis=-1)
+        total = counts.sum(axis=-1, keepdims=True)
+        return _divide(counts, total * widths), edges
+
+    def quantile(self, q):
+        q_arr = np.asarray(q, dtype=np.float64)
+        if np.isnan(q_arr).any() or (q_arr < 0).any() or (q_arr > 1).any():
+            raise ValueError(f"q must be in [0, 1], got {q!r}")
+        counts = self.counts_
+        counts = counts[None, :] if self._ndim == 1 else counts
+        c = counts.astype(np.float64)
+        total = c.sum(axis=1)
+        cum = np.cumsum(c, axis=1)
+        flat_q = q_arr.reshape(-1)
+        target = np.maximum(flat_q[:, None] * total[None, :], 1e-12)
+        b = np.minimum((cum[None, :, :] < target[:, :, None]).sum(axis=2), self.bins - 1)
+        cols = np.arange(c.shape[0])[None, :]
+        prev = np.where(b > 0, cum[cols, np.maximum(b - 1, 0)], 0.0)
+        inbin = c[cols, b]
+        frac = np.clip(np.divide(target - prev, inbin, out=np.zeros_like(target),
+                                 where=inbin > 0), 0.0, 1.0)
+        values = self.lo_[None, :] + self.width_[None, :] * (b + frac)
+        values = np.where(total[None, :] > 0, values, np.nan)
+        if self._ndim == 1:
+            return _finish(values[:, 0].reshape(q_arr.shape))
+        return values.reshape(q_arr.shape + (c.shape[0],))
+
+
+class StreamStats:
+    def __init__(self, bins=64, range=None, quantiles=(0.25, 0.5, 0.75), window=None):
+        q = np.asarray(quantiles, dtype=np.float64).reshape(-1)
+        if np.isnan(q).any() or (q < 0).any() or (q > 1).any():
+            raise ValueError(f"quantiles must be in [0, 1], got {quantiles!r}")
+        self.quantiles = tuple(float(v) for v in q)
+        self.window = window
+        self._hist = StreamingHistogram(bins=bins, range=range, window=window)
+        self.reset()
+
+    def reset(self):
+        self._hist.reset()
+        self._running = RunningStats()
+        self._chunks = None if self.window is None else deque(maxlen=self.window)
+        self._ndim = None
+        self.n_chunks_ = 0
+        return self
+
+    def update_stats(self, X_chunk):
+        X, ndim = _as_chunk(X_chunk, "X_chunk")
+        self._hist.update(X[:, 0] if ndim == 1 else X)
+        self._ndim = ndim
+        if self._chunks is None:
+            self._running.partial_fit(X)
+        else:
+            valid = ~np.isnan(X)
+            n = valid.sum(axis=0).astype(np.float64)
+            mean = np.divide(np.where(valid, X, 0.0).sum(axis=0), n,
+                             out=np.zeros(X.shape[1]), where=n > 0)
+            M2 = np.where(valid, X - mean, 0.0)
+            M2 = (M2 * M2).sum(axis=0)
+            lo = np.where(valid, X, np.inf).min(axis=0, initial=np.inf)
+            hi = np.where(valid, X, -np.inf).max(axis=0, initial=-np.inf)
+            self._chunks.append((n, mean, M2, lo, hi))
+        self.n_chunks_ += 1
+        return self
+
+    update = update_stats
+    partial_fit = update_stats
+
+    def _check_fitted(self):
+        if self._ndim is None:
+            raise RuntimeError("StreamStats has seen no data; call update_stats first")
+
+    def _moments(self):
+        self._check_fitted()
+        if self._chunks is None:
+            r = self._running
+            return r.n_, r.mean_, r.M2_, r.min_, r.max_
+        ns, means, M2s, los, his = (np.stack(v) for v in zip(*self._chunks))
+        n = ns.sum(axis=0)
+        mean = np.divide((ns * means).sum(axis=0), n, out=np.zeros_like(n), where=n > 0)
+        M2 = M2s.sum(axis=0) + (ns * (means - mean) ** 2).sum(axis=0)
+        return n, mean, M2, los.min(axis=0), his.max(axis=0)
+
+    def _shape(self, values):
+        values = np.asarray(values)
+        return _finish(values[0]) if self._ndim == 1 else values.copy()
+
+    def count(self):
+        return self._shape(self._moments()[0].astype(np.int64))
+
+    def mean(self):
+        n, mean = self._moments()[:2]
+        return self._shape(np.where(n > 0, mean, np.nan))
+
+    def var(self, ddof=0):
+        ddof = _check_ddof(ddof)
+        n, _, M2 = self._moments()[:3]
+        return self._shape(_divide(M2, n - ddof))
+
+    def std(self, ddof=0):
+        return self._shape(np.sqrt(np.atleast_1d(self.var(ddof))))
+
+    def min(self):
+        lo = self._moments()[3]
+        return self._shape(np.where(np.isfinite(lo), lo, np.nan))
+
+    def max(self):
+        hi = self._moments()[4]
+        return self._shape(np.where(np.isfinite(hi), hi, np.nan))
+
+    def quantile(self, q):
+        self._check_fitted()
+        return self._hist.quantile(q)
+
+    def median(self):
+        return self.quantile(0.5)
+
+    def histogram(self, density=False):
+        self._check_fitted()
+        return self._hist.histogram(density)
+
+    def summary(self):
+        out = {"count": self.count(), "mean": self.mean(), "std": self.std(),
+               "min": self.min(), "max": self.max()}
+        values = self.quantile(np.asarray(self.quantiles))
+        for level, value in zip(self.quantiles, values):
+            out[f"q{level:g}"] = value
+        return out

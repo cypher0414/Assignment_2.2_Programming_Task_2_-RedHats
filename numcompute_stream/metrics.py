@@ -6,6 +6,8 @@ Regression: mse. Binary classification: roc_curve, auc, roc_auc_score.
 All functions are vectorised and work with any label type, including strings.
 """
 
+from collections import deque
+
 import numpy as np
 
 __all__ = [
@@ -494,3 +496,277 @@ def roc_auc_score(y_true, y_score, pos_label=1):
     """
     fpr, tpr, _ = roc_curve(y_true, y_score, pos_label=pos_label)
     return auc(fpr, tpr)
+
+__all__ += [
+    "StreamingConfusionMatrix",
+    "StreamingAccuracy",
+    "StreamingPrecision",
+    "StreamingRecall",
+    "StreamingF1",
+    "StreamingAUC",
+]
+
+
+def _check_window(window):
+    if window is None:
+        return None
+    if isinstance(window, (bool, np.bool_)) or not isinstance(window, (int, np.integer)):
+        raise TypeError(f"window must be an integer or None, got {type(window).__name__}")
+    if window < 1:
+        raise ValueError(f"window must be >= 1, got {window}")
+    return int(window)
+
+
+def _embed(cm, labels_from, labels_to):
+    if labels_from.size == labels_to.size:
+        return cm
+    idx = np.searchsorted(labels_to, labels_from)
+    out = np.zeros((labels_to.size, labels_to.size), dtype=np.int64)
+    out[np.ix_(idx, idx)] = cm
+    return out
+
+
+def _prf_from_counts(tp, pred_pos, true_pos, average, zero_division):
+    if average == "micro":
+        tp, pred_pos, true_pos = tp.sum(), pred_pos.sum(), true_pos.sum()
+    p = _safe_divide(tp, pred_pos, zero_division)
+    r = _safe_divide(tp, true_pos, zero_division)
+    f = _safe_divide(2 * p * r, p + r, zero_division)
+    if average in ("binary", "micro"):
+        return float(np.sum(p)), float(np.sum(r)), float(np.sum(f))
+    if average == "macro":
+        return float(p.mean()), float(r.mean()), float(f.mean())
+    if average == "weighted":
+        if true_pos.sum() == 0:
+            return (float(zero_division),) * 3
+        w = true_pos / true_pos.sum()
+        return float(p @ w), float(r @ w), float(f @ w)
+    return p, r, f
+
+
+def _as_chunk_pair(y_true, y_pred, names=("y_true", "y_pred")):
+    a = _as_1d(y_true, names[0])
+    b = _as_1d(y_pred, names[1])
+    if a.size == 0 and b.size == 0:
+        return None
+    return _check_pair(a, b, names)
+
+
+class StreamingConfusionMatrix:
+    def __init__(self, labels=None, window=None):
+        self.window = _check_window(window)
+        if labels is None:
+            self.labels = None
+        else:
+            arr = np.asarray(labels)
+            uniq = np.unique(arr)
+            if arr.ndim != 1 or arr.size == 0 or uniq.size != arr.size:
+                raise ValueError("labels must be a non-empty 1-D sequence without duplicates")
+            self.labels = uniq
+        self.reset()
+
+    def reset(self):
+        self.labels_ = None if self.labels is None else self.labels.copy()
+        k = 0 if self.labels_ is None else self.labels_.size
+        self._total = np.zeros((k, k), dtype=np.int64)
+        self._chunks = None if self.window is None else deque(maxlen=self.window)
+        self.n_updates_ = 0
+        self.n_samples_ = 0
+        return self
+
+    def update(self, y_true, y_pred):
+        pair = _as_chunk_pair(y_true, y_pred)
+        if pair is None:
+            return self
+        a, b = pair
+        seen = np.unique(np.concatenate([a, b]))
+        if self.labels is not None:
+            unknown = seen[~np.isin(seen, self.labels_)]
+            if unknown.size:
+                raise ValueError(
+                    f"labels {unknown[:5].tolist()} are not in labels={self.labels_.tolist()}"
+                )
+        elif self.labels_ is None:
+            self.labels_ = seen
+            self._total = np.zeros((seen.size, seen.size), dtype=np.int64)
+        else:
+            merged = np.union1d(self.labels_, seen)
+            if merged.size != self.labels_.size:
+                self._total = _embed(self._total, self.labels_, merged)
+                self.labels_ = merged
+        k = self.labels_.size
+        flat = np.searchsorted(self.labels_, a) * k + np.searchsorted(self.labels_, b)
+        cm = np.bincount(flat, minlength=k * k).reshape(k, k).astype(np.int64)
+        self._total += cm
+        if self._chunks is not None:
+            self._chunks.append((self.labels_, cm))
+        self.n_updates_ += 1
+        self.n_samples_ += a.size
+        return self
+
+    def result(self):
+        if self._chunks is None:
+            return self._total.copy()
+        k = 0 if self.labels_ is None else self.labels_.size
+        out = np.zeros((k, k), dtype=np.int64)
+        for labels, cm in self._chunks:
+            out += _embed(cm, labels, self.labels_)
+        return out
+
+
+class StreamingAccuracy:
+    def __init__(self, window=None):
+        self.window = _check_window(window)
+        self.reset()
+
+    def reset(self):
+        self._correct = 0
+        self._total = 0
+        self._chunks = None if self.window is None else deque(maxlen=self.window)
+        return self
+
+    def update(self, y_true, y_pred):
+        pair = _as_chunk_pair(y_true, y_pred)
+        if pair is None:
+            return self
+        a, b = pair
+        correct = int(np.count_nonzero(a == b))
+        self._correct += correct
+        self._total += a.size
+        if self._chunks is not None:
+            self._chunks.append((correct, a.size))
+        return self
+
+    @property
+    def n_samples_(self):
+        if self._chunks is None:
+            return self._total
+        return int(sum(n for _, n in self._chunks))
+
+    def result(self):
+        if self._chunks is None:
+            correct, total = self._correct, self._total
+        else:
+            correct = sum(c for c, _ in self._chunks)
+            total = sum(n for _, n in self._chunks)
+        return correct / total if total else float("nan")
+
+
+class _StreamingPRF:
+    _INDEX = 0
+
+    def __init__(self, average="macro", pos_label=1, labels=None, zero_division=0.0,
+                 window=None):
+        if average not in VALID_AVERAGES:
+            raise ValueError(f"average must be one of {VALID_AVERAGES}, got {average!r}")
+        self.average = average
+        self.pos_label = pos_label
+        self.zero_division = zero_division
+        self._cm = StreamingConfusionMatrix(labels=labels, window=window)
+
+    def reset(self):
+        self._cm.reset()
+        return self
+
+    def update(self, y_true, y_pred):
+        self._cm.update(y_true, y_pred)
+        return self
+
+    def confusion_matrix(self):
+        return self._cm.result()
+
+    @property
+    def labels_(self):
+        return self._cm.labels_
+
+    def _all(self):
+        cm = self._cm.result()
+        labels = self._cm.labels_
+        if labels is None or cm.sum() == 0:
+            nan = float("nan")
+            return nan, nan, nan
+        tp = np.diag(cm)
+        pred_pos = cm.sum(axis=0)
+        true_pos = cm.sum(axis=1)
+        if self.average == "binary":
+            if labels.size > 2:
+                raise ValueError(
+                    f"average='binary' needs at most 2 classes, got {labels.size} "
+                    f"{labels.tolist()}. Use average='macro', 'micro' or 'weighted'"
+                )
+            pos = labels == self.pos_label
+            tp, pred_pos, true_pos = tp[pos], pred_pos[pos], true_pos[pos]
+        return _prf_from_counts(tp, pred_pos, true_pos, self.average, self.zero_division)
+
+    def result(self):
+        return self._all()[self._INDEX]
+
+
+class StreamingPrecision(_StreamingPRF):
+    _INDEX = 0
+
+
+class StreamingRecall(_StreamingPRF):
+    _INDEX = 1
+
+
+class StreamingF1(_StreamingPRF):
+    _INDEX = 2
+
+
+class StreamingAUC:
+    def __init__(self, pos_label=1, n_bins=1000, score_range=(0.0, 1.0), window=None):
+        if isinstance(n_bins, (bool, np.bool_)) or not isinstance(n_bins, (int, np.integer)):
+            raise TypeError(f"n_bins must be an integer, got {type(n_bins).__name__}")
+        if n_bins < 2:
+            raise ValueError(f"n_bins must be >= 2, got {n_bins}")
+        lo, hi = (float(v) for v in score_range)
+        if not (np.isfinite(lo) and np.isfinite(hi) and lo < hi):
+            raise ValueError(f"score_range must be finite with low < high, got {score_range!r}")
+        self.pos_label = pos_label
+        self.n_bins = int(n_bins)
+        self.score_range = (lo, hi)
+        self.window = _check_window(window)
+        self.reset()
+
+    def reset(self):
+        self._pos = np.zeros(self.n_bins, dtype=np.int64)
+        self._neg = np.zeros(self.n_bins, dtype=np.int64)
+        self._chunks = None if self.window is None else deque(maxlen=self.window)
+        return self
+
+    def update(self, y_true, y_score):
+        pair = _as_chunk_pair(y_true, y_score, ("y_true", "y_score"))
+        if pair is None:
+            return self
+        a, s = pair
+        s = np.asarray(s, dtype=np.float64)
+        if not np.isfinite(s).all():
+            raise ValueError("y_score must be finite")
+        lo, hi = self.score_range
+        idx = np.floor((np.clip(s, lo, hi) - lo) / (hi - lo) * self.n_bins).astype(np.int64)
+        idx = np.minimum(idx, self.n_bins - 1)
+        is_pos = a == self.pos_label
+        pos = np.bincount(idx[is_pos], minlength=self.n_bins)
+        neg = np.bincount(idx[~is_pos], minlength=self.n_bins)
+        self._pos += pos
+        self._neg += neg
+        if self._chunks is not None:
+            self._chunks.append((pos, neg))
+        return self
+
+    def result(self):
+        if self._chunks is None:
+            pos, neg = self._pos, self._neg
+        else:
+            pos = np.zeros(self.n_bins, dtype=np.int64)
+            neg = np.zeros(self.n_bins, dtype=np.int64)
+            for p, q in self._chunks:
+                pos += p
+                neg += q
+        n_pos, n_neg = int(pos.sum()), int(neg.sum())
+        if n_pos == 0 or n_neg == 0:
+            return float("nan")
+        below = np.cumsum(neg) - neg
+        wins = pos.astype(np.float64) @ below + 0.5 * (pos.astype(np.float64) @ neg)
+        return float(wins / (n_pos * n_neg))
