@@ -3,13 +3,13 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "numcompute"
-version = "0.1.0"
-description = "NumCompute: a vectorised scientific computing toolkit built with plain Python and NumPy."
+name = "numcompute-stream"
+version = "0.2.0"
+description = "NumCompute-Stream: a decision tree-based streaming machine learning framework built with plain Python, NumPy and matplotlib."
 readme = "README.md"
 requires-python = ">=3.9"
-dependencies = ["numpy>=1.22"]
-keywords = ["numpy", "scientific-computing", "statistics", "preprocessing", "machine-learning"]
+dependencies = ["numpy>=1.22", "matplotlib>=3.5"]
+keywords = ["numpy", "scientific-computing", "statistics", "preprocessing", "machine-learning", "decision-tree", "streaming", "online-learning"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",

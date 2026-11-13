@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from numCompute.io import iter_csv, load_csv, load_mixed_csv
+from numcompute_stream.io import iter_csv, load_csv, load_mixed_csv
 
 @pytest.fixture
 def write_csv(tmp_path):

@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from numCompute import optim
+from numcompute_stream import optim
 
 
 def quad(x):

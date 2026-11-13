@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from numCompute import sort_search as ss
+from numcompute_stream import sort_search as ss
 
 
 def test_stable_sort_matches_numpy_both_directions():

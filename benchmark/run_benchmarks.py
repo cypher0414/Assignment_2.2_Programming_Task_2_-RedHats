@@ -73,7 +73,7 @@ def _import_package():
     -----
     Time: O(1) after the first import. Space: O(1).
     """
-    for name in ("numcompute", "numCompute"):
+    for name in ("numcompute_stream", "numcompute", "numCompute"):
         try:
             return import_module(name)
         except ImportError:

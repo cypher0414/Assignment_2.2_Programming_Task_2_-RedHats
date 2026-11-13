@@ -1,6 +1,6 @@
 import numpy as np
 
-from numCompute.preprocessing import (StandardScaler, MinMaxScaler, Imputer,
+from numcompute_stream.preprocessing import (StandardScaler, MinMaxScaler, Imputer,
                                       OneHotEncoder, ColumnTransformer)
 
 
@@ -269,7 +269,7 @@ def test_column_transformer_errors():
 
 # ---------------------------------------------------------------- Pipeline use
 def test_transformers_work_inside_pipeline_given_y():
-    from numCompute.pipeline import Pipeline, Transformer
+    from numcompute_stream.pipeline import Pipeline, Transformer
     X = make_data(seed=2, nan_frac=0.0)
     y = np.arange(X.shape[0])
     for t in (StandardScaler(), MinMaxScaler(), Imputer(), OneHotEncoder(), ColumnTransformer(StandardScaler(), None, [0], [])):

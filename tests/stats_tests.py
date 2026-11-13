@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from numCompute import stats
+from numcompute_stream import stats
 
 
 def test_count_ignores_nan_and_supports_axis():

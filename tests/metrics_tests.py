@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from numCompute.metrics import (
+from numcompute_stream.metrics import (
     accuracy,
     auc,
     confusion_matrix,

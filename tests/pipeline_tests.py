@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from numCompute.pipeline import Estimator, FeatureUnion, Pipeline, Transformer
+from numcompute_stream.pipeline import Estimator, FeatureUnion, Pipeline, Transformer
 
 # stand-in steps
 

@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from numCompute.utils import (
+from numcompute_stream.utils import (
     INTERPOLATIONS,
     MISSING_TOKENS,
     as_float_array,
