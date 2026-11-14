@@ -9,6 +9,8 @@ import inspect
 
 import numpy as np
 
+from .metrics import accuracy
+
 __all__ = ["Transformer", "Estimator", "Pipeline", "FeatureUnion"]
 
 
@@ -366,6 +368,24 @@ class Pipeline(Transformer):
                 f"final step {name!r} ({type(final).__name__}) has no predict method"
             )
         return final.predict(self._transform_intermediate(X))
+
+    def predict_proba(self, X):
+        self._check_fitted()
+        name, final = self.steps[-1]
+        if not hasattr(final, "predict_proba"):
+            raise TypeError(
+                f"final step {name!r} ({type(final).__name__}) has no predict_proba method"
+            )
+        return final.predict_proba(self._transform_intermediate(X))
+
+    def score(self, X, y):
+        return accuracy(y, self.predict(X))
+
+    @property
+    def is_ready(self):
+        if not self._is_fitted:
+            return False
+        return bool(getattr(self.steps[-1][1], "is_fitted_", True))
 
 
 class FeatureUnion(Transformer):
