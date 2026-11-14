@@ -5,8 +5,8 @@ pipeline, utils, benchmarking.
 """
 
 from . import (io, metrics, optim, pipeline, preprocessing,
-               rank, sort_search, stats, utils)
+               rank, sort_search, stats, stream, tree, utils, visualise)
 
-__version__ = "0.1.0"
-__all__ = ["io", "metrics", "optim", "pipeline",
-           "preprocessing", "rank", "sort_search", "stats", "utils"]
+__version__ = "0.2.0"
+__all__ = ["io", "metrics", "optim", "pipeline", "preprocessing", "rank",
+           "sort_search", "stats", "stream", "tree", "utils", "visualise"]
