@@ -1,3 +1,6 @@
+"""Tests for numcompute_stream.tree: impurity, the vectorised split search,
+DecisionTreeClassifier fitting and prediction, buffered partial_fit, and edge cases
+(ties, adjacent floats, huge values, NaN, unseen classes, invalid input)."""
 import numpy as np
 import pytest
 
@@ -5,6 +8,7 @@ from numcompute_stream.tree import DecisionTreeClassifier, best_split,impurity
 
 
 def make_blobs(n=300, seed=0):
+    """Two separable classes in 3 features, seeded."""
     rng = np.random.default_rng(seed)
     X = rng.normal(size=(n, 3))
     y = (X[:, 0] + 0.5 * X[:, 1] > 0).astype(int)
@@ -12,6 +16,7 @@ def make_blobs(n=300, seed=0):
 
 
 def brute_force_split(X, y, n_classes, criterion="gini"):
+    """Reference split search that tries every cut with plain loops."""
     best = (np.inf, -1, np.nan)
     n = len(y)
     parent = impurity(np.bincount(y, minlength=n_classes), criterion)
@@ -30,6 +35,7 @@ def brute_force_split(X, y, n_classes, criterion="gini"):
 
 
 def per_row_predict(tree, X):
+    """Reference prediction that walks the tree one row at a time."""
     t = tree.tree_
     out = []
     for row in X:

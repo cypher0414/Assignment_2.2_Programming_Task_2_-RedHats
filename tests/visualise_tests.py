@@ -1,3 +1,5 @@
+"""Tests for numcompute_stream.visualise, run with the non-interactive Agg backend:
+every plot returns a Figure, saves to file and validates its input."""
 import matplotlib
 
 matplotlib.use("Agg")
@@ -11,6 +13,7 @@ from numcompute_stream import visualise as V
 
 @pytest.fixture(autouse=True)
 def close_figures():
+    """Close all figures after each test."""
     yield
     plt.close("all")
 

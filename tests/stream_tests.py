@@ -1,3 +1,6 @@
+"""Tests for numcompute_stream.stream and the streaming pipeline: Pipeline.partial_fit
+with a buffered tree, StreamTrainer logging and drift recovery, CSV streaming,
+memory accounting and streaming preprocessing."""
 import os
 
 import numpy as np
@@ -10,6 +13,7 @@ from numcompute_stream.tree import DecisionTreeClassifier
 
 
 def drifting_data(n=2000, seed=0):
+    """Seeded data whose labelling rule changes halfway through."""
     rng = np.random.default_rng(seed)
     X = rng.normal(size=(n, 3))
     y = (X[:, 0] > 0).astype(int)
@@ -18,6 +22,7 @@ def drifting_data(n=2000, seed=0):
 
 
 def tree_pipeline(buffer_size=400):
+    """Imputer -> StandardScaler -> buffered DecisionTreeClassifier."""
     return Pipeline([
         ("impute", Imputer()),
         ("scale", StandardScaler()),

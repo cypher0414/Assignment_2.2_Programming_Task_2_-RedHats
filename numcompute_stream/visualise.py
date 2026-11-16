@@ -1,3 +1,14 @@
+"""
+visualise.py
+Reusable matplotlib plots for streaming experiments: a metric over chunks,
+two models compared on the same metric, predictions against ground truth on
+the latest chunk, a confusion matrix, and a buffer_size trade-off view.
+
+Every function draws into a new figure (or a given Axes), optionally saves
+it to a file, optionally shows it, and returns the matplotlib Figure, so it
+works the same in scripts, notebooks and pipeline logs.
+"""
+
 import os
 
 import matplotlib.pyplot as plt
@@ -23,6 +34,25 @@ SEQUENTIAL = ("#fcfcfb", "#cde2fb", "#86b6ef", "#3987e5", "#1c5cab", "#0d366b")
 
 
 def _as_series(values, name):
+    """
+    Validate a metric series.
+
+    Parameters
+    ----------
+    values : array_like, shape (n,)
+        One value per chunk; NaN is drawn as a gap.
+    name : str
+        Name used in error messages.
+
+    Returns
+    -------
+    np.ndarray of float, shape (n,)
+
+    Raises
+    ------
+    ValueError
+        If the values are not numeric, not 1-D, or empty.
+    """
     try:
         arr = np.asarray(values, dtype=np.float64)
     except (TypeError, ValueError) as exc:
@@ -33,6 +63,7 @@ def _as_series(values, name):
 
 
 def _new_axes(ax, figsize):
+    """Return (figure, axes): the given Axes or a new single-plot figure."""
     if ax is not None:
         return ax.figure, ax
     fig, ax = plt.subplots(figsize=figsize)
@@ -40,6 +71,14 @@ def _new_axes(ax, figsize):
 
 
 def _style(ax, title=None, xlabel=None, ylabel=None):
+    """
+    Apply the shared look: quiet spines and grid, muted text.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+    title, xlabel, ylabel : str, optional
+    """
     ax.set_facecolor(SURFACE)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
@@ -57,6 +96,7 @@ def _style(ax, title=None, xlabel=None, ylabel=None):
 
 
 def _mark_retrains(ax, retrain_points, label=True):
+    """Draw a thin dashed vertical line at every chunk where the model retrained."""
     if retrain_points is None:
         return
     points = np.asarray(retrain_points).reshape(-1)
@@ -66,6 +106,22 @@ def _mark_retrains(ax, retrain_points, label=True):
 
 
 def _finish(fig, save_path, show):
+    """
+    Save and/or show a figure, then return it.
+
+    Parameters
+    ----------
+    fig : matplotlib.figure.Figure
+    save_path : str or path-like, optional
+        File to write (format from the extension, e.g. .png, .pdf, .svg).
+        Missing folders are created.
+    show : bool
+        Call plt.show() (inline display in notebooks, a window in scripts).
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+    """
     fig.patch.set_facecolor(SURFACE)
     fig.tight_layout()
     if save_path is not None:
@@ -81,6 +137,38 @@ def _finish(fig, save_path, show):
 def plot_metric_over_time(metric_values, title="Metric over time", ylabel="Accuracy",
                           xlabel="Chunk", label=None, retrain_points=None, ylim=None,
                           ax=None, save_path=None, show=False):
+    """
+    Plot one metric across chunks (e.g. accuracy of a streaming model).
+
+    Parameters
+    ----------
+    metric_values : array_like, shape (n_chunks,)
+        One value per chunk. NaN (e.g. before the first retrain) leaves a gap.
+    title : str, default "Metric over time"
+    ylabel : str, default "Accuracy"
+    xlabel : str, default "Chunk"
+    label : str, optional
+        Series name shown at the end of the line.
+    retrain_points : array_like of int, optional
+        Chunks where the model retrained, drawn as dashed vertical lines.
+    ylim : (float, float), optional
+        y-axis limits.
+    ax : matplotlib.axes.Axes, optional
+        Draw into this Axes instead of a new figure.
+    save_path : str or path-like, optional
+        Save the figure to this file.
+    show : bool, default False
+        Display the figure with plt.show().
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+
+    Raises
+    ------
+    ValueError
+        If `metric_values` is not a non-empty numeric 1-D sequence.
+    """
     values = _as_series(metric_values, "metric_values")
     fig, ax = _new_axes(ax, (8, 3.6))
     x = np.arange(values.size)
@@ -106,6 +194,32 @@ def plot_metric_over_time(metric_values, title="Metric over time", ylabel="Accur
 def compare_models(metric1, metric2, labels=("Model 1", "Model 2"), title="Model comparison",
                    ylabel="Accuracy", xlabel="Chunk", ylim=None, ax=None, save_path=None,
                    show=False):
+    """
+    Compare two models on the same streaming metric (e.g. trees with
+    different buffer_size values).
+
+    Parameters
+    ----------
+    metric1, metric2 : array_like, shape (n1,) and (n2,)
+        Metric per chunk for each model; the lengths may differ. NaN leaves
+        a gap.
+    labels : (str, str), default ("Model 1", "Model 2")
+        Names of the two models; the legend also shows each model's mean.
+    title, ylabel, xlabel : str
+    ylim : (float, float), optional
+    ax : matplotlib.axes.Axes, optional
+    save_path : str or path-like, optional
+    show : bool, default False
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+
+    Raises
+    ------
+    ValueError
+        If a series is invalid or `labels` does not hold two names.
+    """
     series = [_as_series(metric1, "metric1"), _as_series(metric2, "metric2")]
     labels = list(labels)
     if len(labels) != 2:
@@ -125,6 +239,31 @@ def compare_models(metric1, metric2, labels=("Model 1", "Model 2"), title="Model
 
 def plot_confusion_matrix(cm, labels=None, title="Confusion matrix", normalize=False, ax=None,
                           save_path=None, show=False):
+    """
+    Heatmap of a confusion matrix with the count (or rate) in every cell.
+
+    Parameters
+    ----------
+    cm : array_like, shape (k, k)
+        Rows are true classes and columns predicted classes.
+    labels : sequence, optional
+        Class names (default 0..k-1).
+    title : str, default "Confusion matrix"
+    normalize : bool, default False
+        Show each row as fractions of its true class.
+    ax : matplotlib.axes.Axes, optional
+    save_path : str or path-like, optional
+    show : bool, default False
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+
+    Raises
+    ------
+    ValueError
+        If `cm` is not square or `labels` has the wrong length.
+    """
     cm = np.asarray(cm, dtype=np.float64)
     if cm.ndim != 2 or cm.shape[0] != cm.shape[1]:
         raise ValueError(f"cm must be a square 2-D array, got shape {cm.shape}")
@@ -158,6 +297,35 @@ def plot_confusion_matrix(cm, labels=None, title="Confusion matrix", normalize=F
 
 def plot_predictions_vs_ground_truth(y_true, y_pred, title="Predictions vs ground truth",
                                      max_points=200, save_path=None, show=False):
+    """
+    Visualise predictions against the true labels of the latest chunk.
+
+    Left: the true class of every sample as a grey ring and each
+    prediction as a mark: a green dot inside the ring when correct, a red
+    cross at the predicted class when wrong. Right: the
+    confusion matrix of the chunk.
+
+    Parameters
+    ----------
+    y_true, y_pred : array_like, shape (n,)
+        True and predicted labels (any type, e.g. ints or strings).
+    title : str, default "Predictions vs ground truth"
+    max_points : int, default 200
+        Show at most this many samples on the left (the first ones), so
+        large chunks stay readable. The confusion matrix uses all samples.
+    save_path : str or path-like, optional
+    show : bool, default False
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+
+    Raises
+    ------
+    ValueError
+        If the arrays are empty, not 1-D or of different lengths, or
+        `max_points` < 1.
+    """
     yt, yp = np.asarray(y_true), np.asarray(y_pred)
     if yt.ndim != 1 or yp.ndim != 1 or yt.size == 0 or yt.size != yp.size:
         raise ValueError(
@@ -195,6 +363,31 @@ def plot_predictions_vs_ground_truth(y_true, y_pred, title="Predictions vs groun
 def plot_buffer_size_tradeoff(buffer_sizes, accuracy, retrain_time, title=None,
                               accuracy_label="Mean prequential accuracy",
                               time_label="Total retrain time (s)", save_path=None, show=False):
+    """
+    Show how accuracy and retraining cost change with buffer_size, as two
+    side-by-side panels sharing the x-axis values (never a dual y-axis).
+
+    Parameters
+    ----------
+    buffer_sizes : array_like, shape (m,)
+    accuracy : array_like, shape (m,)
+    retrain_time : array_like, shape (m,)
+    title : str, optional
+        Figure title.
+    accuracy_label, time_label : str
+        y-axis labels of the two panels.
+    save_path : str or path-like, optional
+    show : bool, default False
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+
+    Raises
+    ------
+    ValueError
+        If the three sequences are invalid or have different lengths.
+    """
     sizes = _as_series(buffer_sizes, "buffer_sizes")
     acc = _as_series(accuracy, "accuracy")
     cost = _as_series(retrain_time, "retrain_time")

@@ -1269,6 +1269,24 @@ __all__ += ["StreamingHistogram", "StreamStats"]
 
 
 def _as_chunk(data, name="data"):
+    """
+    Validate a chunk as a 2-D float array and remember whether it was 1-D.
+
+    Parameters
+    ----------
+    data : array_like, shape (n,) or (n, d)
+        Numbers; NaN is allowed and ignored, infinity is rejected.
+
+    Returns
+    -------
+    (np.ndarray of float, shape (n, d), int)
+        The data as 2-D, and the original number of dimensions (1 or 2).
+
+    Raises
+    ------
+    ValueError
+        If `data` is not numeric, contains infinity, or is not 1-D or 2-D.
+    """
     arr = _as_float_array(data, name)
     if arr.ndim > 2:
         raise ValueError(f"{name} must be 1-D or 2-D, got shape {arr.shape}")
@@ -1276,7 +1294,61 @@ def _as_chunk(data, name="data"):
 
 
 class StreamingHistogram:
+    """
+    Histogram and approximate quantiles of a stream, per column, in fixed
+    memory.
+
+    Parameters
+    ----------
+    bins : int, default 20
+        Number of equal-width bins per column (must be even when `range` is
+        None, see Notes).
+    range : (float, float), optional
+        Fixed (low, high) range shared by all columns. Values outside it are
+        counted in `underflow_` / `overflow_` instead of a bin. If None the
+        range adapts to the data (see Notes).
+    window : int or None, default None
+        None accumulates over the whole stream; an int keeps only the last
+        `window` updates (a sliding window over chunks). Needs a fixed
+        `range`, because bins must not move while old chunks are kept.
+
+    Attributes
+    ----------
+    lo_ : np.ndarray, shape (d,)
+        Left edge of the first bin of every column.
+    width_ : np.ndarray, shape (d,)
+        Bin width of every column.
+    underflow_, overflow_ : np.ndarray of int64, shape (d,)
+        Values below / above a fixed range.
+
+    Notes
+    -----
+    Adaptive range: the first values of a column set its range (a constant
+    column gets a range of width 1 around its value). When a later value
+    falls outside, the bin width doubles and neighbouring pairs of bins are
+    merged, which keeps every count exact and the number of bins fixed;
+    this repeats until the value fits. Only the resolution changes.
+
+    Every update is vectorised over all columns: bin indices come from one
+    floor division and the counts from one np.bincount on (column, bin)
+    pairs. Quantiles interpolate linearly inside the bin that holds the
+    requested rank, so their error is at most one bin width.
+
+    Time per update: O(n d + d bins). Space: O(d bins) (times `window`).
+    """
+
     def __init__(self, bins=20, range=None, window=None):
+        """
+        Create an empty histogram.
+
+        Raises
+        ------
+        TypeError
+            If `bins` or `window` is not an integer.
+        ValueError
+            If `bins` < 2, `bins` is odd with an adaptive range, `range` is
+            not finite with low < high, or a window is used without a range.
+        """
         if isinstance(bins, (bool, np.bool_)) or not isinstance(bins, (int, np.integer)):
             raise TypeError(f"bins must be an integer, got {type(bins).__name__}")
         if bins < 2:
@@ -1301,6 +1373,14 @@ class StreamingHistogram:
         self.reset()
 
     def reset(self):
+        """
+        Forget all counts.
+
+        Returns
+        -------
+        StreamingHistogram
+            The same object (`self`).
+        """
         self._ndim = None
         self._counts = None
         self._chunks = None if self.window is None else deque(maxlen=self.window)
@@ -1309,6 +1389,7 @@ class StreamingHistogram:
         return self
 
     def _init_columns(self, d):
+        """Allocate the per-column state for d columns."""
         self._counts = np.zeros((d, self.bins), dtype=np.int64)
         self.underflow_ = np.zeros(d, dtype=np.int64)
         self.overflow_ = np.zeros(d, dtype=np.int64)
@@ -1321,12 +1402,24 @@ class StreamingHistogram:
             self.width_ = np.full(d, (hi - lo) / self.bins)
 
     def _expand(self, col_min, col_max, has):
+        """
+        Set the range of new columns and widen columns that cannot hold the
+        chunk (adaptive mode only).
+
+        Parameters
+        ----------
+        col_min, col_max : np.ndarray, shape (d,)
+            Chunk minimum and maximum per column (ignoring NaN).
+        has : np.ndarray of bool, shape (d,)
+            Columns with at least one valid value in the chunk.
+        """
         B = self.bins
         fresh = has & (self.width_ == 0)
         if fresh.any():
             span = col_max[fresh] - col_min[fresh]
             flat = span == 0
             self.lo_[fresh] = np.where(flat, col_min[fresh] - 0.5, col_min[fresh])
+            # a hair wider than the data, so rounding never puts the maximum past the last edge
             self.width_[fresh] = np.where(flat, 1.0, span * (1.0 + 1e-9)) / B
         while True:
             hi = self.lo_ + self.width_ * B
@@ -1345,6 +1438,25 @@ class StreamingHistogram:
             self.width_[grow] *= 2.0
 
     def update(self, data):
+        """
+        Add one chunk.
+
+        Parameters
+        ----------
+        data : array_like, shape (n,) or (n, d)
+            Numbers; NaN is ignored. May have n = 0.
+
+        Returns
+        -------
+        StreamingHistogram
+            The same object (`self`).
+
+        Raises
+        ------
+        ValueError
+            If `data` is invalid (see `_as_chunk`) or its number of columns
+            or dimensions differs from the first chunk.
+        """
         X, ndim = _as_chunk(data)
         n, d = X.shape
         if self._counts is None:
@@ -1372,6 +1484,7 @@ class StreamingHistogram:
             above = valid & (X > hi)
             inside = valid & ~below & ~above
             idx = np.floor((np.where(inside, X, self.lo_) - self.lo_) / safe_width)
+        # the right edge of the last bin is closed, so x == high lands in bin B - 1
         idx = np.clip(idx.astype(np.int64), 0, B - 1)
         cols = np.broadcast_to(np.arange(d), X.shape)
         flat = cols[inside] * B + idx[inside]
@@ -1386,11 +1499,19 @@ class StreamingHistogram:
     partial_fit = update
 
     def _check_fitted(self):
+        """Raise RuntimeError if no chunk has been seen yet."""
         if self._counts is None:
             raise RuntimeError("StreamingHistogram has seen no data; call update first")
 
     @property
     def counts_(self):
+        """
+        Current bin counts (in the window, if one is set).
+
+        Returns
+        -------
+        np.ndarray of int64, shape (bins,) for 1-D data or (d, bins)
+        """
         self._check_fitted()
         if self._chunks is None:
             counts = self._counts
@@ -1402,11 +1523,31 @@ class StreamingHistogram:
 
     @property
     def edges_(self):
+        """
+        Current bin edges.
+
+        Returns
+        -------
+        np.ndarray of float, shape (bins + 1,) for 1-D data or (d, bins + 1)
+        """
         self._check_fitted()
         edges = self.lo_[:, None] + self.width_[:, None] * np.arange(self.bins + 1)
         return edges[0] if self._ndim == 1 else edges
 
     def histogram(self, density=False):
+        """
+        Counts (or densities) and edges, like `stats.histogram`.
+
+        Parameters
+        ----------
+        density : bool, default False
+            Return densities that integrate to 1 instead of counts.
+
+        Returns
+        -------
+        (np.ndarray, np.ndarray)
+            Counts or densities, and edges.
+        """
         counts, edges = self.counts_, self.edges_
         if not density:
             return counts, edges
@@ -1415,6 +1556,27 @@ class StreamingHistogram:
         return _divide(counts, total * widths), edges
 
     def quantile(self, q):
+        """
+        Approximate quantiles from the histogram.
+
+        Parameters
+        ----------
+        q : float or array_like of float
+            Levels in [0, 1].
+
+        Returns
+        -------
+        float or np.ndarray
+            Shape q.shape for 1-D data, q.shape + (d,) for 2-D data. NaN
+            for a column with no values. The error is at most one bin width.
+
+        Raises
+        ------
+        ValueError
+            If a level is outside [0, 1].
+        RuntimeError
+            If no chunk has been seen yet.
+        """
         q_arr = np.asarray(q, dtype=np.float64)
         if np.isnan(q_arr).any() or (q_arr < 0).any() or (q_arr > 1).any():
             raise ValueError(f"q must be in [0, 1], got {q!r}")
@@ -1424,6 +1586,7 @@ class StreamingHistogram:
         total = c.sum(axis=1)
         cum = np.cumsum(c, axis=1)
         flat_q = q_arr.reshape(-1)
+        # a tiny floor makes q = 0 land in the first non-empty bin
         target = np.maximum(flat_q[:, None] * total[None, :], 1e-12)
         b = np.minimum((cum[None, :, :] < target[:, :, None]).sum(axis=2), self.bins - 1)
         cols = np.arange(c.shape[0])[None, :]
@@ -1439,7 +1602,44 @@ class StreamingHistogram:
 
 
 class StreamStats:
+    """
+    Streaming summary statistics of chunked data: count, mean, variance,
+    standard deviation, min, max, quantiles and a histogram, updated with
+    `update_stats(X_chunk)`.
+
+    Parameters
+    ----------
+    bins : int, default 64
+        Histogram bins per column, used for quantiles (see
+        `StreamingHistogram`).
+    range : (float, float), optional
+        Fixed histogram range; None adapts the range to the data.
+    quantiles : sequence of float, default (0.25, 0.5, 0.75)
+        Levels reported by `summary`.
+    window : int or None, default None
+        None summarises the whole stream. An int summarises only the last
+        `window` chunks (sliding window); it needs a fixed `range`.
+
+    Notes
+    -----
+    Cumulative moments reuse `RunningStats` (Chan et al. parallel merge of
+    count, mean and M2). In window mode, the per-chunk (count, mean, M2)
+    summaries are kept and merged on demand with the same formula in
+    vectorised form:
+    n = sum n_i, mean = sum n_i m_i / n, M2 = sum M2_i + sum n_i (m_i - mean)^2.
+    NaN is ignored, infinity is rejected, and an all-NaN or empty chunk
+    changes nothing.
+    """
+
     def __init__(self, bins=64, range=None, quantiles=(0.25, 0.5, 0.75), window=None):
+        """
+        Create an empty summary.
+
+        Raises
+        ------
+        ValueError, TypeError
+            As for `StreamingHistogram`, or a quantile level outside [0, 1].
+        """
         q = np.asarray(quantiles, dtype=np.float64).reshape(-1)
         if np.isnan(q).any() or (q < 0).any() or (q > 1).any():
             raise ValueError(f"quantiles must be in [0, 1], got {quantiles!r}")
@@ -1449,6 +1649,14 @@ class StreamStats:
         self.reset()
 
     def reset(self):
+        """
+        Forget everything seen so far.
+
+        Returns
+        -------
+        StreamStats
+            The same object (`self`).
+        """
         self._hist.reset()
         self._running = RunningStats()
         self._chunks = None if self.window is None else deque(maxlen=self.window)
@@ -1457,6 +1665,25 @@ class StreamStats:
         return self
 
     def update_stats(self, X_chunk):
+        """
+        Update every statistic with one chunk.
+
+        Parameters
+        ----------
+        X_chunk : array_like, shape (n,) or (n, d)
+            Chunk of numbers; NaN is ignored. May have n = 0.
+
+        Returns
+        -------
+        StreamStats
+            The same object (`self`).
+
+        Raises
+        ------
+        ValueError
+            If the chunk is invalid or its layout differs from the first
+            chunk.
+        """
         X, ndim = _as_chunk(X_chunk, "X_chunk")
         self._hist.update(X[:, 0] if ndim == 1 else X)
         self._ndim = ndim
@@ -1479,10 +1706,18 @@ class StreamStats:
     partial_fit = update_stats
 
     def _check_fitted(self):
+        """Raise RuntimeError if no chunk has been seen yet."""
         if self._ndim is None:
             raise RuntimeError("StreamStats has seen no data; call update_stats first")
 
     def _moments(self):
+        """
+        Merged (n, mean, M2, min, max) per column.
+
+        Returns
+        -------
+        tuple of five np.ndarray, shape (d,)
+        """
         self._check_fitted()
         if self._chunks is None:
             r = self._running
@@ -1494,44 +1729,70 @@ class StreamStats:
         return n, mean, M2, los.min(axis=0), his.max(axis=0)
 
     def _shape(self, values):
+        """Return a scalar for 1-D streams and the per-column array otherwise."""
         values = np.asarray(values)
         return _finish(values[0]) if self._ndim == 1 else values.copy()
 
     def count(self):
+        """Number of non-NaN values per column."""
         return self._shape(self._moments()[0].astype(np.int64))
 
     def mean(self):
+        """Mean per column (NaN for a column with no values)."""
         n, mean = self._moments()[:2]
         return self._shape(np.where(n > 0, mean, np.nan))
 
     def var(self, ddof=0):
+        """
+        Variance per column.
+
+        Parameters
+        ----------
+        ddof : int, default 0
+            Delta degrees of freedom; NaN where n - ddof <= 0.
+        """
         ddof = _check_ddof(ddof)
         n, _, M2 = self._moments()[:3]
         return self._shape(_divide(M2, n - ddof))
 
     def std(self, ddof=0):
+        """Standard deviation per column; see `var`."""
         return self._shape(np.sqrt(np.atleast_1d(self.var(ddof))))
 
     def min(self):
+        """Minimum per column (NaN for a column with no values)."""
         lo = self._moments()[3]
         return self._shape(np.where(np.isfinite(lo), lo, np.nan))
 
     def max(self):
+        """Maximum per column (NaN for a column with no values)."""
         hi = self._moments()[4]
         return self._shape(np.where(np.isfinite(hi), hi, np.nan))
 
     def quantile(self, q):
+        """Approximate quantiles; see `StreamingHistogram.quantile`."""
         self._check_fitted()
         return self._hist.quantile(q)
 
     def median(self):
+        """Approximate median, quantile(0.5)."""
         return self.quantile(0.5)
 
     def histogram(self, density=False):
+        """Counts (or densities) and edges; see `StreamingHistogram.histogram`."""
         self._check_fitted()
         return self._hist.histogram(density)
 
     def summary(self):
+        """
+        All statistics in one dictionary.
+
+        Returns
+        -------
+        dict
+            Keys 'count', 'mean', 'std', 'min', 'max' and one key per
+            quantile level such as 'q0.25'.
+        """
         out = {"count": self.count(), "mean": self.mean(), "std": self.std(),
                "min": self.min(), "max": self.max()}
         values = self.quantile(np.asarray(self.quantiles))

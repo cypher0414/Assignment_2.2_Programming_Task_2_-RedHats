@@ -497,6 +497,10 @@ def roc_auc_score(y_true, y_score, pos_label=1):
     fpr, tpr, _ = roc_curve(y_true, y_score, pos_label=pos_label)
     return auc(fpr, tpr)
 
+# ---------------------------------------------------------------------------
+# Streaming metrics
+# ---------------------------------------------------------------------------
+
 __all__ += [
     "StreamingConfusionMatrix",
     "StreamingAccuracy",
@@ -508,6 +512,26 @@ __all__ += [
 
 
 def _check_window(window):
+    """
+    Validate a rolling-window length.
+
+    Parameters
+    ----------
+    window : int or None
+        Number of most recent updates (chunks) to keep, or None for a
+        cumulative metric over the whole stream.
+
+    Returns
+    -------
+    int or None
+
+    Raises
+    ------
+    TypeError
+        If `window` is not an integer or None.
+    ValueError
+        If `window` < 1.
+    """
     if window is None:
         return None
     if isinstance(window, (bool, np.bool_)) or not isinstance(window, (int, np.integer)):
@@ -518,6 +542,27 @@ def _check_window(window):
 
 
 def _embed(cm, labels_from, labels_to):
+    """
+    Place a confusion matrix built on `labels_from` into the (larger)
+    label set `labels_to`.
+
+    Parameters
+    ----------
+    cm : np.ndarray of int64, shape (k_from, k_from)
+    labels_from : np.ndarray, shape (k_from,)
+        Sorted labels of `cm`; a subset of `labels_to`.
+    labels_to : np.ndarray, shape (k_to,)
+        Sorted target labels.
+
+    Returns
+    -------
+    np.ndarray of int64, shape (k_to, k_to)
+        `cm` with zero rows and columns for the labels it did not know.
+
+    Notes
+    -----
+    Time: O(k_to^2). Space: O(k_to^2).
+    """
     if labels_from.size == labels_to.size:
         return cm
     idx = np.searchsorted(labels_to, labels_from)
@@ -527,6 +572,23 @@ def _embed(cm, labels_from, labels_to):
 
 
 def _prf_from_counts(tp, pred_pos, true_pos, average, zero_division):
+    """
+    Precision, recall and F1 from per-class counts.
+
+    Parameters
+    ----------
+    tp, pred_pos, true_pos : np.ndarray, shape (k,)
+        True positives, predicted positives and actual positives per class.
+    average : {"binary", "micro", "macro", "weighted", None}
+        Averaging rule, as in `precision`. For "binary" the arrays hold the
+        single positive class.
+    zero_division : float
+        Value returned for a 0/0 ratio.
+
+    Returns
+    -------
+    tuple of three floats, or three np.ndarray of shape (k,) if average is None
+    """
     if average == "micro":
         tp, pred_pos, true_pos = tp.sum(), pred_pos.sum(), true_pos.sum()
     p = _safe_divide(tp, pred_pos, zero_division)
@@ -545,6 +607,20 @@ def _prf_from_counts(tp, pred_pos, true_pos, average, zero_division):
 
 
 def _as_chunk_pair(y_true, y_pred, names=("y_true", "y_pred")):
+    """
+    Validate one chunk of labels for a streaming update.
+
+    Returns
+    -------
+    (np.ndarray, np.ndarray) or None
+        The two 1-D arrays, or None if both are empty (an empty chunk is a
+        no-op in streaming mode).
+
+    Raises
+    ------
+    ValueError
+        As for `_check_pair` (shape, length or NaN problems).
+    """
     a = _as_1d(y_true, names[0])
     b = _as_1d(y_pred, names[1])
     if a.size == 0 and b.size == 0:
@@ -553,7 +629,47 @@ def _as_chunk_pair(y_true, y_pred, names=("y_true", "y_pred")):
 
 
 class StreamingConfusionMatrix:
+    """
+    Confusion matrix that accumulates over chunks.
+
+    Parameters
+    ----------
+    labels : array_like, optional
+        Fixed label set (sorted internally). Labels outside it raise
+        ValueError. Without it, labels are learned as they appear and the
+        matrix grows; earlier counts keep their meaning.
+    window : int or None, default None
+        None accumulates over the whole stream. An int keeps only the last
+        `window` updates (a rolling window over chunks).
+
+    Attributes
+    ----------
+    labels_ : np.ndarray or None
+        Sorted labels seen (or given) so far; row/column order of `result`.
+    n_updates_ : int
+        Number of non-empty chunks seen.
+    n_samples_ : int
+        Number of samples seen.
+
+    Notes
+    -----
+    Each chunk is counted with one np.bincount on the flattened
+    (true, predicted) index pair, so an update costs O(n + k^2) and memory
+    is O(k^2) (O(window * k^2) for a rolling window), independent of the
+    stream length.
+    """
+
     def __init__(self, labels=None, window=None):
+        """
+        Create an empty confusion matrix.
+
+        Raises
+        ------
+        ValueError
+            If `labels` is empty or has duplicates, or `window` < 1.
+        TypeError
+            If `window` is not an integer or None.
+        """
         self.window = _check_window(window)
         if labels is None:
             self.labels = None
@@ -566,6 +682,14 @@ class StreamingConfusionMatrix:
         self.reset()
 
     def reset(self):
+        """
+        Forget all counts.
+
+        Returns
+        -------
+        StreamingConfusionMatrix
+            The same object (`self`).
+        """
         self.labels_ = None if self.labels is None else self.labels.copy()
         k = 0 if self.labels_ is None else self.labels_.size
         self._total = np.zeros((k, k), dtype=np.int64)
@@ -575,6 +699,25 @@ class StreamingConfusionMatrix:
         return self
 
     def update(self, y_true, y_pred):
+        """
+        Add one chunk of true and predicted labels.
+
+        Parameters
+        ----------
+        y_true, y_pred : array_like, shape (n,)
+            Labels of the chunk. Both empty is a no-op.
+
+        Returns
+        -------
+        StreamingConfusionMatrix
+            The same object (`self`).
+
+        Raises
+        ------
+        ValueError
+            If the shapes differ, a label array contains NaN, or a label is
+            outside a fixed `labels`.
+        """
         pair = _as_chunk_pair(y_true, y_pred)
         if pair is None:
             return self
@@ -605,6 +748,15 @@ class StreamingConfusionMatrix:
         return self
 
     def result(self):
+        """
+        Current confusion matrix.
+
+        Returns
+        -------
+        np.ndarray of int64, shape (k, k)
+            Rows are true labels and columns predicted labels, both in the
+            order of `labels_`. Shape (0, 0) before any data.
+        """
         if self._chunks is None:
             return self._total.copy()
         k = 0 if self.labels_ is None else self.labels_.size
@@ -615,17 +767,64 @@ class StreamingConfusionMatrix:
 
 
 class StreamingAccuracy:
+    """
+    Accuracy over a stream, cumulative or over the last `window` chunks.
+
+    Parameters
+    ----------
+    window : int or None, default None
+        None for the cumulative accuracy, an int for a rolling window over
+        the most recent updates.
+
+    Attributes
+    ----------
+    n_samples_ : int
+        Samples counted so far (in the window if one is set).
+
+    Notes
+    -----
+    Stores two integers per chunk at most, so memory is O(1) (O(window)
+    with a window).
+    """
+
     def __init__(self, window=None):
+        """Create an empty accumulator; see the class docstring."""
         self.window = _check_window(window)
         self.reset()
 
     def reset(self):
+        """
+        Forget all counts.
+
+        Returns
+        -------
+        StreamingAccuracy
+            The same object (`self`).
+        """
         self._correct = 0
         self._total = 0
         self._chunks = None if self.window is None else deque(maxlen=self.window)
         return self
 
     def update(self, y_true, y_pred):
+        """
+        Add one chunk.
+
+        Parameters
+        ----------
+        y_true, y_pred : array_like, shape (n,)
+            Labels of the chunk. Both empty is a no-op.
+
+        Returns
+        -------
+        StreamingAccuracy
+            The same object (`self`).
+
+        Raises
+        ------
+        ValueError
+            If the shapes differ or a label array contains NaN.
+        """
         pair = _as_chunk_pair(y_true, y_pred)
         if pair is None:
             return self
@@ -639,11 +838,20 @@ class StreamingAccuracy:
 
     @property
     def n_samples_(self):
+        """Number of samples the current result is based on."""
         if self._chunks is None:
             return self._total
         return int(sum(n for _, n in self._chunks))
 
     def result(self):
+        """
+        Current accuracy.
+
+        Returns
+        -------
+        float
+            Fraction of correct predictions, or NaN before any data.
+        """
         if self._chunks is None:
             correct, total = self._correct, self._total
         else:
@@ -653,10 +861,42 @@ class StreamingAccuracy:
 
 
 class _StreamingPRF:
+    """
+    Shared implementation of streaming precision, recall and F1.
+
+    Parameters
+    ----------
+    average : {"binary", "micro", "macro", "weighted", None}, default "macro"
+        Averaging rule, as in `precision`.
+    pos_label : label, default 1
+        Positive class for average="binary".
+    labels : array_like, optional
+        Fixed label set, passed to `StreamingConfusionMatrix`.
+    zero_division : float, default 0.0
+        Value used for 0/0 ratios.
+    window : int or None, default None
+        Rolling window over chunks, as in `StreamingConfusionMatrix`.
+
+    Notes
+    -----
+    Everything is derived from a streaming confusion matrix (true
+    positives on the diagonal, predicted positives in the column sums,
+    actual positives in the row sums), so the cumulative result equals the
+    batch function applied to all the data seen.
+    """
+
     _INDEX = 0
 
     def __init__(self, average="macro", pos_label=1, labels=None, zero_division=0.0,
                  window=None):
+        """
+        Create an empty metric.
+
+        Raises
+        ------
+        ValueError
+            If `average` is unknown, or as for `StreamingConfusionMatrix`.
+        """
         if average not in VALID_AVERAGES:
             raise ValueError(f"average must be one of {VALID_AVERAGES}, got {average!r}")
         self.average = average
@@ -665,21 +905,55 @@ class _StreamingPRF:
         self._cm = StreamingConfusionMatrix(labels=labels, window=window)
 
     def reset(self):
+        """
+        Forget all counts.
+
+        Returns
+        -------
+        The same object (`self`).
+        """
         self._cm.reset()
         return self
 
     def update(self, y_true, y_pred):
+        """
+        Add one chunk of true and predicted labels.
+
+        Returns
+        -------
+        The same object (`self`).
+
+        Raises
+        ------
+        ValueError
+            As for `StreamingConfusionMatrix.update`.
+        """
         self._cm.update(y_true, y_pred)
         return self
 
     def confusion_matrix(self):
+        """The underlying confusion matrix (see `StreamingConfusionMatrix.result`)."""
         return self._cm.result()
 
     @property
     def labels_(self):
+        """Sorted labels seen (or given) so far."""
         return self._cm.labels_
 
     def _all(self):
+        """
+        Precision, recall and F1 of the current counts.
+
+        Returns
+        -------
+        tuple
+            (precision, recall, f1); NaN for all three before any data.
+
+        Raises
+        ------
+        ValueError
+            For average="binary" when more than two labels have been seen.
+        """
         cm = self._cm.result()
         labels = self._cm.labels_
         if labels is None or cm.sum() == 0:
@@ -699,23 +973,75 @@ class _StreamingPRF:
         return _prf_from_counts(tp, pred_pos, true_pos, self.average, self.zero_division)
 
     def result(self):
+        """
+        Current value of the metric.
+
+        Returns
+        -------
+        float, or np.ndarray of shape (k,) if average is None
+            NaN before any data.
+        """
         return self._all()[self._INDEX]
 
 
 class StreamingPrecision(_StreamingPRF):
+    """Streaming precision TP / (TP + FP); parameters as in `_StreamingPRF`."""
+
     _INDEX = 0
 
 
 class StreamingRecall(_StreamingPRF):
+    """Streaming recall TP / (TP + FN); parameters as in `_StreamingPRF`."""
+
     _INDEX = 1
 
 
 class StreamingF1(_StreamingPRF):
+    """Streaming F1, the harmonic mean of precision and recall; parameters as in `_StreamingPRF`."""
+
     _INDEX = 2
 
 
 class StreamingAUC:
+    """
+    ROC AUC over a stream, using fixed-memory score histograms.
+
+    Parameters
+    ----------
+    pos_label : label, default 1
+        Label of the positive class; every other label is negative.
+    n_bins : int, default 1000
+        Number of equal-width score bins.
+    score_range : (float, float), default (0.0, 1.0)
+        Range of the scores (probabilities by default). Scores outside it
+        are clipped to the nearest edge.
+    window : int or None, default None
+        None accumulates over the whole stream; an int keeps only the last
+        `window` updates.
+
+    Notes
+    -----
+    Positive and negative scores are counted per bin, and the AUC is the
+    Mann-Whitney statistic on the bins: a positive beats every negative in
+    a lower bin and ties (counts 0.5) with every negative in the same bin.
+    That is exact whenever scores in the same bin are equal (for example
+    predicted probabilities of a tree, which take few distinct values) and
+    otherwise within the bin resolution. Memory is O(n_bins) regardless of
+    the stream length and each update costs O(n + n_bins).
+    """
+
     def __init__(self, pos_label=1, n_bins=1000, score_range=(0.0, 1.0), window=None):
+        """
+        Create an empty accumulator.
+
+        Raises
+        ------
+        TypeError
+            If `n_bins` or `window` is not an integer.
+        ValueError
+            If `n_bins` < 2, `window` < 1, or the range is not finite with
+            low < high.
+        """
         if isinstance(n_bins, (bool, np.bool_)) or not isinstance(n_bins, (int, np.integer)):
             raise TypeError(f"n_bins must be an integer, got {type(n_bins).__name__}")
         if n_bins < 2:
@@ -730,12 +1056,41 @@ class StreamingAUC:
         self.reset()
 
     def reset(self):
+        """
+        Forget all counts.
+
+        Returns
+        -------
+        StreamingAUC
+            The same object (`self`).
+        """
         self._pos = np.zeros(self.n_bins, dtype=np.int64)
         self._neg = np.zeros(self.n_bins, dtype=np.int64)
         self._chunks = None if self.window is None else deque(maxlen=self.window)
         return self
 
     def update(self, y_true, y_score):
+        """
+        Add one chunk of labels and scores.
+
+        Parameters
+        ----------
+        y_true : array_like, shape (n,)
+            True labels.
+        y_score : array_like, shape (n,)
+            Scores; larger means "more positive". Both empty is a no-op.
+
+        Returns
+        -------
+        StreamingAUC
+            The same object (`self`).
+
+        Raises
+        ------
+        ValueError
+            If the lengths differ or `y_score` is not numeric or contains
+            NaN or infinity.
+        """
         pair = _as_chunk_pair(y_true, y_score, ("y_true", "y_score"))
         if pair is None:
             return self
@@ -756,6 +1111,15 @@ class StreamingAUC:
         return self
 
     def result(self):
+        """
+        Current AUC.
+
+        Returns
+        -------
+        float
+            Area under the ROC curve in [0, 1], or NaN while only one class
+            has been seen (the AUC is undefined then).
+        """
         if self._chunks is None:
             pos, neg = self._pos, self._neg
         else:
@@ -767,6 +1131,7 @@ class StreamingAUC:
         n_pos, n_neg = int(pos.sum()), int(neg.sum())
         if n_pos == 0 or n_neg == 0:
             return float("nan")
+        # negatives in strictly lower bins, for every bin
         below = np.cumsum(neg) - neg
         wins = pos.astype(np.float64) @ below + 0.5 * (pos.astype(np.float64) @ neg)
         return float(wins / (n_pos * n_neg))

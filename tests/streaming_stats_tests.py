@@ -1,3 +1,5 @@
+"""Tests for StreamStats.update_stats and StreamingHistogram: exact streaming
+moments, quantile error bounds, sliding windows and adaptive histogram ranges."""
 import numpy as np
 import pytest
 
@@ -6,6 +8,7 @@ from numcompute_stream.stats import StreamingHistogram, StreamStats
 
 
 def chunks(X, size):
+    """Split X into consecutive chunks of the given size."""
     return [X[i:i + size] for i in range(0, len(X), size)]
 
 

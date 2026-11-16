@@ -1,8 +1,17 @@
+"""
+stream_baselines.py
+Pure-Python (loop-based) reference implementations of the streaming
+components, used only by bench_stream.py to measure the speed-up of the
+vectorised versions. Each one returns exactly what its NumCompute-Stream
+counterpart returns, so the benchmark can check that both agree.
+"""
+
 import bisect
 import math
 
 
 def _impurity(counts, total, criterion):
+    """Gini or entropy of one list of class counts, with Python loops."""
     if total == 0:
         return 0.0
     if criterion == "gini":
@@ -20,6 +29,25 @@ def _impurity(counts, total, criterion):
 
 
 def loop_best_split(X, y, n_classes, criterion="gini"):
+    """
+    Best split of one node by scanning every feature and every cut in Python.
+
+    Parameters
+    ----------
+    X : list of list of float, shape (n, d)
+        Feature rows without missing values.
+    y : list of int, shape (n,)
+        Class codes in [0, n_classes).
+    n_classes : int
+    criterion : {"gini", "entropy"}
+
+    Returns
+    -------
+    (int, float, float)
+        Feature, threshold and impurity decrease, with the same tie-breaking
+        as `tree.best_split` (first feature, then lowest threshold); (-1,
+        nan, 0.0) if no split is possible.
+    """
     n = len(y)
     d = len(X[0]) if n else 0
     total = [0] * n_classes
@@ -48,6 +76,20 @@ def loop_best_split(X, y, n_classes, criterion="gini"):
 
 
 def loop_predict(tree, rows):
+    """
+    Predict by walking every row down a fitted tree, one row at a time.
+
+    Parameters
+    ----------
+    tree : DecisionTreeClassifier
+        A fitted tree.
+    rows : list of list of float
+
+    Returns
+    -------
+    list
+        Predicted labels.
+    """
     t = tree.tree_
     feature, threshold = t.feature.tolist(), t.threshold.tolist()
     left, right = t.children_left.tolist(), t.children_right.tolist()
@@ -62,6 +104,19 @@ def loop_predict(tree, rows):
 
 
 def loop_confusion_stream(chunks):
+    """
+    Accumulate a confusion matrix over chunks with a dict of counters.
+
+    Parameters
+    ----------
+    chunks : list of (list, list)
+        (y_true, y_pred) per chunk.
+
+    Returns
+    -------
+    list of list of int
+        Matrix with rows/columns in sorted label order.
+    """
     counts, labels = {}, set()
     for y_true, y_pred in chunks:
         for t, p in zip(y_true, y_pred):
@@ -73,6 +128,21 @@ def loop_confusion_stream(chunks):
 
 
 def loop_histogram_stream(chunks, bins, lo, hi):
+    """
+    Fixed-range streaming histogram, one value at a time with bisect.
+
+    Parameters
+    ----------
+    chunks : list of list of float
+    bins : int
+    lo, hi : float
+        Range; values outside it are not counted.
+
+    Returns
+    -------
+    list of int
+        Count per bin (the last bin includes `hi`).
+    """
     width = (hi - lo) / bins
     edges = [lo + width * i for i in range(bins + 1)]
     counts = [0] * bins

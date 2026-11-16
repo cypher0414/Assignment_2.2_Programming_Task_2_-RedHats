@@ -1,3 +1,15 @@
+"""
+tree.py
+Decision tree classifier built from scratch with NumPy, with buffered
+retraining for streaming data.
+
+DecisionTreeClassifier grows a depth-limited CART-style tree using Gini or
+entropy impurity. fit(X, y) trains from scratch. partial_fit(X_chunk, y_chunk)
+appends the chunk to an internal buffer, and once the buffer holds at least
+`buffer_size` samples the tree is retrained on the buffered data and the
+buffer is cleared. Between retrains, predict uses the most recent tree.
+"""
+
 import time
 import numpy as np
 from .metrics import accuracy
@@ -9,6 +21,32 @@ _CRITERIA = ("gini", "entropy")
 _MAX_FEATURES_STRINGS = ("sqrt", "log2")
 
 def _check_int(value, name, minimum, allow_none=False):
+    """
+    Validate an integer hyperparameter.
+
+    Parameters
+    ----------
+    value : object
+        Value to check.
+    name : str
+        Parameter name used in error messages.
+    minimum : int
+        Smallest allowed value.
+    allow_none : bool, default False
+        Accept None and return it unchanged.
+
+    Returns
+    -------
+    int or None
+        The validated value.
+
+    Raises
+    ------
+    TypeError
+        If `value` is not an integer (booleans are rejected).
+    ValueError
+        If `value` is smaller than `minimum`.
+    """
     if value is None and allow_none:
         return None
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
@@ -18,6 +56,28 @@ def _check_int(value, name, minimum, allow_none=False):
     return int(value)
 
 def _check_X(X, n_features=None, name="X"):
+    """
+    Validate a feature matrix.
+
+    Parameters
+    ----------
+    X : array_like, shape (n_samples, n_features)
+        Numeric features. NaN means missing; infinity is rejected.
+    n_features : int, optional
+        Expected number of columns.
+    name : str, default "X"
+        Name used in error messages.
+
+    Returns
+    -------
+    np.ndarray of float64, shape (n_samples, n_features)
+
+    Raises
+    ------
+    ValueError
+        If `X` is not numeric, not 2-D, contains infinity, or has the wrong
+        number of columns.
+    """
     X = as_float_array(X, name, ndim=2, allow_inf=False).astype(np.float64, copy=False)
     if n_features is not None and X.shape[1] != n_features:
         raise ValueError(
@@ -26,6 +86,26 @@ def _check_X(X, n_features=None, name="X"):
     return X
 
 def _check_y(y, n_samples):
+    """
+    Validate a label vector against the number of samples.
+
+    Parameters
+    ----------
+    y : array_like, shape (n_samples,) or (n_samples, 1)
+        Class labels of any type (integers, strings, ...).
+    n_samples : int
+        Number of rows of the matching X.
+
+    Returns
+    -------
+    np.ndarray, shape (n_samples,)
+
+    Raises
+    ------
+    ValueError
+        If `y` is not 1-D, its length differs from `n_samples`, or it
+        contains NaN.
+    """
     y = np.asarray(y)
     if y.ndim == 2 and y.shape[1] == 1:
         y = y.ravel()
@@ -40,6 +120,33 @@ def _check_y(y, n_samples):
     return y
 
 def impurity(counts, criterion="gini"):
+    """
+    Impurity of one or many class-count vectors.
+
+    Parameters
+    ----------
+    counts : array_like, shape (..., n_classes)
+        Class counts; the last axis holds one count per class.
+    criterion : {"gini", "entropy"}, default "gini"
+        Gini impurity 1 - sum(p^2), or entropy -sum(p log2 p).
+
+    Returns
+    -------
+    float or np.ndarray, shape counts.shape[:-1]
+        Impurity of every count vector. An empty vector (all zeros) has
+        impurity 0.
+
+    Raises
+    ------
+    ValueError
+        If `criterion` is unknown.
+
+    Notes
+    -----
+    Fully vectorised: the same call scores every candidate split of every
+    feature at once. 0 * log(0) is taken as 0 without evaluating log(0).
+    Time: O(N). Space: O(N) for N count entries.
+    """
     if criterion not in _CRITERIA:
         raise ValueError(f"criterion must be one of {_CRITERIA}, got {criterion!r}")
     counts = np.asarray(counts, dtype=np.float64)
@@ -48,12 +155,62 @@ def impurity(counts, criterion="gini"):
     if criterion == "gini":
         out = 1.0 - np.sum(p * p, axis=-1)
     else:
+        # log2(p) is only evaluated where p > 0, so 0 * log(0) contributes 0
         logp = np.log2(p, out=np.zeros_like(p), where=p > 0)
         out = -np.sum(p * logp, axis=-1)
     out = np.where(total[..., 0] > 0, out, 0.0)
+    # rounding can leave values like -1e-17 for pure nodes
     return np.maximum(out, 0.0)
 
 def best_split(X, y, n_classes, criterion="gini", features=None, min_samples_leaf=1):
+    """
+    Find the best axis-aligned split of one node, vectorised over all
+    candidate thresholds and features.
+
+    Parameters
+    ----------
+    X : np.ndarray of float, shape (n, d)
+        Samples in the node. NaN means missing.
+    y : np.ndarray of int, shape (n,)
+        Class codes in [0, n_classes).
+    n_classes : int
+        Number of classes.
+    criterion : {"gini", "entropy"}, default "gini"
+        Impurity measure.
+    features : array_like of int, optional
+        Columns to consider (default: all). Ties are broken in this order.
+    min_samples_leaf : int, default 1
+        Minimum number of samples each child must keep.
+
+    Returns
+    -------
+    feature : int
+        Best column, or -1 if no valid split exists.
+    threshold : float
+        Samples with X[:, feature] <= threshold go left; NaN never satisfies
+        the comparison, so missing values go right. NaN if no split.
+    gain : float
+        Impurity decrease (parent impurity minus weighted child impurity),
+        0.0 if no split.
+
+    Notes
+    -----
+    For every feature the column is sorted once (NaN last) and the class
+    counts on the left of every cut are a cumulative sum of one-hot labels,
+    so all n - 1 thresholds of all features are scored in one array
+    expression instead of a Python loop. A cut is only valid between two
+    different finite values (ties can never be separated) or between the
+    last finite value and the missing values. Thresholds are midpoints
+    computed as a/2 + b/2, which cannot overflow; if the midpoint rounds up
+    to the larger value (adjacent floats), the smaller value is used, so
+    the split always separates exactly the intended samples.
+
+    Ties between equally good splits go to the earliest feature in
+    `features`, then to the smallest threshold, so results are deterministic.
+
+    Time: O(m n log n + m n k) for m features and k classes.
+    Space: O(m n k).
+    """
     n = X.shape[0]
     feats = np.arange(X.shape[1]) if features is None else np.asarray(features, dtype=np.int64)
     if n < 2 or feats.size == 0:
@@ -63,6 +220,7 @@ def best_split(X, y, n_classes, criterion="gini", features=None, min_samples_lea
     xs = np.take_along_axis(cols, order, axis=0)
     onehot = np.zeros((n, n_classes))
     onehot[np.arange(n), y] = 1.0
+    # left[i, j] = class counts of the first i + 1 sorted samples of feature j
     left = np.cumsum(onehot[order], axis=0)[:-1]
     total = onehot.sum(axis=0)
     right = total - left
@@ -78,6 +236,7 @@ def best_split(X, y, n_classes, criterion="gini", features=None, min_samples_lea
     if not valid.any():
         return -1, np.nan, 0.0
     child = np.where(valid, child, np.inf)
+    # feature-major argmin: ties go to the first feature, then the lowest cut
     flat = int(np.argmin(child.T))
     j, i = divmod(flat, n - 1)
     gain = max(float(impurity(total, criterion) - child[i, j]), 0.0)
@@ -91,7 +250,34 @@ def best_split(X, y, n_classes, criterion="gini", features=None, min_samples_lea
     return int(feats[j]), float(threshold), gain
 
 class _TreeArrays:
+    """
+    Flat-array storage of a fitted tree.
+
+    Node i is a leaf when feature[i] == -1. Internal nodes send a sample to
+    children_left[i] when x[feature[i]] <= threshold[i] and to
+    children_right[i] otherwise. value[i] holds the class counts of the
+    training samples that reached node i.
+
+    Attributes
+    ----------
+    feature : np.ndarray of int64, shape (n_nodes,)
+    threshold : np.ndarray of float64, shape (n_nodes,)
+    children_left, children_right : np.ndarray of int64, shape (n_nodes,)
+    value : np.ndarray of float64, shape (n_nodes, n_classes)
+    impurity : np.ndarray of float64, shape (n_nodes,)
+    n_node_samples : np.ndarray of int64, shape (n_nodes,)
+    depth : np.ndarray of int64, shape (n_nodes,)
+    """
+
     def __init__(self, feature, threshold, left, right, value, impurity_, n_samples, depth):
+        """
+        Pack Python lists built during growth into NumPy arrays.
+
+        Parameters
+        ----------
+        feature, threshold, left, right, value, impurity_, n_samples, depth : list
+            One entry per node, in creation order.
+        """
         self.feature = np.asarray(feature, dtype=np.int64)
         self.threshold = np.asarray(threshold, dtype=np.float64)
         self.children_left = np.asarray(left, dtype=np.int64)
@@ -103,26 +289,112 @@ class _TreeArrays:
 
     @property
     def node_count(self):
+        """Number of nodes (internal + leaves)."""
         return int(self.feature.size)
 
     @property
     def max_depth(self):
+        """Depth of the deepest node (the root has depth 0)."""
         return int(self.depth.max())
 
     @property
     def n_leaves(self):
+        """Number of leaves."""
         return int(np.count_nonzero(self.feature < 0))
 
     @property
     def nbytes(self):
+        """Memory used by the node arrays, in bytes."""
         return int(sum(a.nbytes for a in (self.feature, self.threshold, self.children_left,
                                           self.children_right, self.value, self.impurity,
                                           self.n_node_samples, self.depth)))
 
 class DecisionTreeClassifier(Estimator):
+    """
+    Depth-limited decision tree classifier with buffered streaming retraining.
+
+    Parameters
+    ----------
+    max_depth : int or None, default None
+        Maximum depth of the tree (root = depth 0). None grows until the
+        leaves are pure or another stopping rule applies.
+    min_samples_split : int, default 2
+        Minimum number of samples a node needs to be split.
+    min_samples_leaf : int, default 1
+        Minimum number of samples each child must keep.
+    max_features : int, float, {"sqrt", "log2"} or None, default None
+        Number of features drawn at random (without replacement) at each
+        node: an int, a fraction of the features, sqrt(d), log2(d), or all
+        features when None.
+    criterion : {"gini", "entropy"}, default "gini"
+        Impurity used to score splits.
+    buffer_size : int, default 500
+        Number of buffered samples that triggers a retrain in partial_fit.
+    classes : array_like, optional
+        All class labels the stream can contain. Fixes the width of
+        predict_proba from the start; labels outside it raise ValueError.
+        Without it, classes are learned from the data as they appear.
+    min_impurity_decrease : float, default 0.0
+        A node is split only if the impurity decrease is at least this.
+    random_state : int or None, default None
+        Seed for the feature sampling used when max_features is set.
+
+    Attributes
+    ----------
+    classes_ : np.ndarray
+        Sorted class labels seen (or given) so far.
+    n_features_in_ : int or None
+        Number of features, fixed by the first non-empty chunk.
+    tree_ : _TreeArrays or None
+        The most recently trained tree.
+    n_retrains_ : int
+        Number of times a tree has been trained.
+    retrain_times_ : list of float
+        Wall-clock seconds of every training run.
+    last_train_size_ : int
+        Number of samples used by the latest training run.
+    n_samples_seen_ : int
+        Samples passed to partial_fit (and fit) so far.
+    retrained_ : bool
+        True if the latest partial_fit call triggered a retrain.
+
+    Notes
+    -----
+    Growth is depth-first with an explicit stack; the only Python loop is
+    over nodes. Split search is fully vectorised (see `best_split`), and
+    prediction routes all samples together one tree level at a time, so its
+    loop runs at most `max_depth` times regardless of the number of samples.
+
+    Missing values (NaN) are allowed in X and always go to the right child.
+    Infinity is rejected. Zero-variance (constant) features can never be
+    split on, and a node whose samples all share one class becomes a leaf.
+    The predicted class of a leaf is the majority class; ties go to the
+    smallest label.
+
+    Because the buffer is cleared after every retrain, each tree is trained
+    on the most recent `buffer_size` (or more) samples only. This makes the
+    model adapt to concept drift, at the cost of forgetting older data.
+
+    Examples
+    --------
+    >>> tree = DecisionTreeClassifier(max_depth=5, buffer_size=500)  # doctest: +SKIP
+    >>> for X_chunk, y_chunk in stream:                               # doctest: +SKIP
+    ...     tree.partial_fit(X_chunk, y_chunk)
+    """
+
     def __init__(self, max_depth=None, min_samples_split=2, min_samples_leaf=1,
                  max_features=None, criterion="gini", buffer_size=500, classes=None,
                  min_impurity_decrease=0.0, random_state=None):
+        """
+        Validate the hyperparameters and create an untrained tree.
+
+        Raises
+        ------
+        TypeError
+            If an integer hyperparameter is not an integer.
+        ValueError
+            If a hyperparameter is out of range or `criterion` is unknown.
+        """
         self.max_depth = _check_int(max_depth, "max_depth", 1, allow_none=True)
         self.min_samples_split = _check_int(min_samples_split, "min_samples_split", 2)
         self.min_samples_leaf = _check_int(min_samples_leaf, "min_samples_leaf", 1)
@@ -145,6 +417,19 @@ class DecisionTreeClassifier(Estimator):
 
     @staticmethod
     def _validate_max_features(max_features):
+        """
+        Check that `max_features` is None, "sqrt", "log2", an int >= 1 or a
+        float in (0, 1].
+
+        Returns
+        -------
+        The value unchanged.
+
+        Raises
+        ------
+        TypeError, ValueError
+            If the value has the wrong type or range.
+        """
         if max_features is None or max_features in _MAX_FEATURES_STRINGS:
             return max_features
         if isinstance(max_features, str):
@@ -163,6 +448,14 @@ class DecisionTreeClassifier(Estimator):
 
     @staticmethod
     def _validate_classes(classes):
+        """
+        Turn `classes` into a sorted array of unique labels.
+
+        Raises
+        ------
+        ValueError
+            If `classes` is empty or contains duplicates.
+        """
         arr = np.asarray(classes)
         if arr.ndim != 1 or arr.size == 0:
             raise ValueError("classes must be a non-empty 1-D sequence of labels")
@@ -172,6 +465,14 @@ class DecisionTreeClassifier(Estimator):
         return uniq
 
     def reset(self):
+        """
+        Forget the trained tree, the buffer and all counters.
+
+        Returns
+        -------
+        DecisionTreeClassifier
+            The same object (`self`).
+        """
         self.classes_ = None if self.classes is None else self.classes.copy()
         self.n_features_in_ = None
         self.tree_ = None
@@ -189,23 +490,35 @@ class DecisionTreeClassifier(Estimator):
 
     @property
     def buffer_count_(self):
+        """Number of samples waiting in the buffer for the next retrain."""
         return self._buffer_count
 
     @property
     def is_fitted_(self):
+        """True once at least one tree has been trained."""
         return self.tree_ is not None
 
     @property
     def n_classes_(self):
+        """Number of classes known so far (0 before any data)."""
         return 0 if self.classes_ is None else int(self.classes_.size)
 
     @property
     def nbytes(self):
+        """Memory held by the tree arrays and the buffer, in bytes."""
         tree = 0 if self.tree_ is None else self.tree_.nbytes
         buf = sum(a.nbytes for a in self._buffer_X) + sum(a.nbytes for a in self._buffer_y)
         return int(tree + buf)
 
     def _update_classes(self, y):
+        """
+        Merge the labels of `y` into `classes_`.
+
+        Raises
+        ------
+        ValueError
+            If `classes` was fixed and `y` holds a label outside it.
+        """
         if y.size == 0:
             return
         seen = np.unique(y)
@@ -220,6 +533,7 @@ class DecisionTreeClassifier(Estimator):
         self.classes_ = seen if self.classes_ is None else np.union1d(self.classes_, seen)
 
     def _n_features_to_draw(self, d):
+        """Resolve `max_features` to a number of columns for d features."""
         mf = self.max_features
         if mf is None:
             return d
@@ -232,6 +546,22 @@ class DecisionTreeClassifier(Estimator):
         return min(mf, d)
 
     def _grow(self, X, y):
+        """
+        Train a new tree on (X, y) and replace the current one.
+
+        Parameters
+        ----------
+        X : np.ndarray of float, shape (n, d)
+            Validated training features.
+        y : np.ndarray, shape (n,)
+            Labels; every label must already be in `classes_`.
+
+        Notes
+        -----
+        Depth-first growth with an explicit stack, so deep trees cannot hit
+        Python's recursion limit. Time: O(nodes * m n log n) in the worst
+        case. Space: O(n m k) for the split search of the largest node.
+        """
         start = time.perf_counter()
         classes = self.classes_
         codes = np.searchsorted(classes, y)
@@ -277,6 +607,7 @@ class DecisionTreeClassifier(Estimator):
             gain_per_feature[f] += idx.size * gain
             left[node] = new_node(left_idx, node_depth + 1)
             right[node] = new_node(right_idx, node_depth + 1)
+            # push right first so the left subtree is grown first
             stack.append((right[node], right_idx))
             stack.append((left[node], left_idx))
 
@@ -288,6 +619,27 @@ class DecisionTreeClassifier(Estimator):
         self.retrain_times_.append(time.perf_counter() - start)
 
     def fit(self, X, y):
+        """
+        Train a tree from scratch on (X, y), discarding any buffered data.
+
+        Parameters
+        ----------
+        X : array_like, shape (n_samples, n_features)
+            Training features; NaN allowed, infinity rejected.
+        y : array_like, shape (n_samples,)
+            Class labels.
+
+        Returns
+        -------
+        DecisionTreeClassifier
+            The same object (`self`).
+
+        Raises
+        ------
+        ValueError
+            On invalid shapes or values, an empty X, or labels outside a
+            fixed `classes`.
+        """
         self.reset()
         X = _check_X(X)
         y = _check_y(y, X.shape[0])
@@ -300,6 +652,37 @@ class DecisionTreeClassifier(Estimator):
         return self
 
     def partial_fit(self, X, y, classes=None):
+        """
+        Add a chunk to the buffer and retrain once the buffer is full.
+
+        Parameters
+        ----------
+        X : array_like, shape (n_chunk, n_features)
+            Chunk of features. May have 0 rows (then nothing changes).
+        y : array_like, shape (n_chunk,)
+            Labels of the chunk.
+        classes : array_like, optional
+            All labels of the stream; only allowed if no data has been seen
+            yet or if it equals the classes already fixed.
+
+        Returns
+        -------
+        DecisionTreeClassifier
+            The same object (`self`).
+
+        Raises
+        ------
+        ValueError
+            On invalid shapes or values, a feature count that differs from
+            earlier chunks, or labels outside a fixed `classes`.
+
+        Notes
+        -----
+        After the call `retrained_` tells whether a retrain happened. The
+        chunk is copied into the buffer, so later changes to the caller's
+        arrays do not affect training. A chunk larger than `buffer_size`
+        triggers one retrain on the whole buffer.
+        """
         if classes is not None:
             fixed = self._validate_classes(classes)
             if self.classes is None:
@@ -328,6 +711,7 @@ class DecisionTreeClassifier(Estimator):
     update = partial_fit
 
     def _retrain_from_buffer(self):
+        """Train on everything in the buffer, then clear the buffer."""
         X = np.concatenate(self._buffer_X, axis=0)
         y = np.concatenate(self._buffer_y, axis=0)
         self._buffer_X, self._buffer_y, self._buffer_count = [], [], 0
@@ -335,12 +719,36 @@ class DecisionTreeClassifier(Estimator):
         self.retrained_ = True
 
     def flush(self):
+        """
+        Retrain on the samples left in the buffer, even if it is not full.
+
+        Returns
+        -------
+        DecisionTreeClassifier
+            The same object (`self`).
+
+        Notes
+        -----
+        Useful at the end of a stream. Does nothing if the buffer is empty.
+        A small leftover buffer gives a weaker tree than the previous one,
+        so call it only when the newest data matters most.
+        """
         self.retrained_ = False
         if self._buffer_count > 0:
             self._retrain_from_buffer()
         return self
 
     def _check_ready(self, X):
+        """
+        Validate X for prediction.
+
+        Raises
+        ------
+        RuntimeError
+            If no tree has been trained yet.
+        ValueError
+            If X is invalid or has the wrong number of features.
+        """
         if self.tree_ is None:
             raise RuntimeError(
                 f"DecisionTreeClassifier has no trained tree yet ({self._buffer_count} of "
@@ -350,6 +758,28 @@ class DecisionTreeClassifier(Estimator):
         return _check_X(X, self.n_features_in_)
 
     def apply(self, X):
+        """
+        Index of the leaf that every sample ends in.
+
+        Parameters
+        ----------
+        X : array_like, shape (n_samples, n_features)
+
+        Returns
+        -------
+        np.ndarray of int64, shape (n_samples,)
+
+        Raises
+        ------
+        RuntimeError, ValueError
+            As for `_check_ready`.
+
+        Notes
+        -----
+        All samples move down together, one tree level per iteration, so the
+        loop runs at most max_depth times and never over samples.
+        Time: O(n * depth). Space: O(n).
+        """
         X = self._check_ready(X)
         t = self.tree_
         node = np.zeros(X.shape[0], dtype=np.int64)
@@ -359,11 +789,30 @@ class DecisionTreeClassifier(Estimator):
             if rows.size == 0:
                 break
             current = node[rows]
+            # NaN <= threshold is False, so missing values go right
             go_left = X[rows, f[rows]] <= t.threshold[current]
             node[rows] = np.where(go_left, t.children_left[current], t.children_right[current])
         return node
 
     def predict_proba(self, X):
+        """
+        Class probabilities from the leaf class frequencies.
+
+        Parameters
+        ----------
+        X : array_like, shape (n_samples, n_features)
+
+        Returns
+        -------
+        np.ndarray of float, shape (n_samples, n_classes_)
+            Columns follow `classes_`. A class first seen after the latest
+            retrain gets probability 0 until the next retrain.
+
+        Raises
+        ------
+        RuntimeError, ValueError
+            As for `apply`.
+        """
         leaves = self.apply(X)
         counts = self.tree_.value[leaves]
         proba = counts / counts.sum(axis=1, keepdims=True)
@@ -374,15 +823,56 @@ class DecisionTreeClassifier(Estimator):
         return out
 
     def predict(self, X):
+        """
+        Predict the majority class of the leaf each sample falls in.
+
+        Parameters
+        ----------
+        X : array_like, shape (n_samples, n_features)
+
+        Returns
+        -------
+        np.ndarray, shape (n_samples,)
+            Labels from `classes_`. Ties between classes go to the smallest
+            label.
+
+        Raises
+        ------
+        RuntimeError
+            If no tree has been trained yet.
+        ValueError
+            If X is invalid or has the wrong number of features.
+        """
         leaves = self.apply(X)
         counts = self.tree_.value[leaves]
         return self._tree_classes[np.argmax(counts, axis=1)]
 
     def score(self, X, y):
+        """
+        Accuracy of `predict(X)` against `y`.
+
+        Returns
+        -------
+        float
+            Fraction of correct predictions.
+        """
         return accuracy(y, self.predict(X))
 
     @property
     def feature_importances_(self):
+        """
+        Total impurity decrease contributed by each feature, normalised to
+        sum to 1 (all zeros if the tree is a single leaf).
+
+        Returns
+        -------
+        np.ndarray of float, shape (n_features_in_,)
+
+        Raises
+        ------
+        RuntimeError
+            If no tree has been trained yet.
+        """
         if self.tree_ is None:
             raise RuntimeError("DecisionTreeClassifier has no trained tree yet")
         total = self._feature_gain.sum()
@@ -391,16 +881,40 @@ class DecisionTreeClassifier(Estimator):
         return self._feature_gain / total
 
     def get_depth(self):
+        """Depth of the trained tree (0 for a single leaf)."""
         if self.tree_ is None:
             raise RuntimeError("DecisionTreeClassifier has no trained tree yet")
         return self.tree_.max_depth
 
     def get_n_leaves(self):
+        """Number of leaves of the trained tree."""
         if self.tree_ is None:
             raise RuntimeError("DecisionTreeClassifier has no trained tree yet")
         return self.tree_.n_leaves
 
     def export_text(self, feature_names=None, decimals=3):
+        """
+        Human-readable text drawing of the tree.
+
+        Parameters
+        ----------
+        feature_names : sequence of str, optional
+            One name per feature (default "x0", "x1", ...).
+        decimals : int, default 3
+            Decimals used for thresholds.
+
+        Returns
+        -------
+        str
+            One line per node, indented by depth.
+
+        Raises
+        ------
+        RuntimeError
+            If no tree has been trained yet.
+        ValueError
+            If `feature_names` has the wrong length.
+        """
         if self.tree_ is None:
             raise RuntimeError("DecisionTreeClassifier has no trained tree yet")
         names = [f"x{i}" for i in range(self.n_features_in_)] if feature_names is None \

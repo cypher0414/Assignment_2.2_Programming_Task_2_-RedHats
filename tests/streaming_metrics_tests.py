@@ -1,3 +1,5 @@
+"""Tests for the streaming metrics in numcompute_stream.metrics: streaming results
+equal the batch metrics, rolling windows, growing label sets, AUC and validation."""
 import numpy as np
 import pytest
 
@@ -5,6 +7,7 @@ from numcompute_stream import metrics as M
 
 
 def labelled_stream(n=1200, k=3, seed=0):
+    """Seeded true and predicted labels, about 70 % correct."""
     rng = np.random.default_rng(seed)
     y_true = rng.integers(0, k, size=n)
     y_pred = np.where(rng.random(n) < 0.7, y_true, rng.integers(0, k, size=n))
@@ -12,6 +15,7 @@ def labelled_stream(n=1200, k=3, seed=0):
 
 
 def feed(metric, a, b, size=97):
+    """Update a metric chunk by chunk and return it."""
     for i in range(0, len(a), size):
         metric.update(a[i:i + size], b[i:i + size])
     return metric

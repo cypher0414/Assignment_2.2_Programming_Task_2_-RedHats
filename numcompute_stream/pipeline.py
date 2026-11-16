@@ -370,6 +370,24 @@ class Pipeline(Transformer):
         return final.predict(self._transform_intermediate(X))
 
     def predict_proba(self, X):
+        """Transform X with every step except the last, then return the
+        model's class probabilities.
+
+        Parameters
+        ----------
+        X: array-like of shape (n_samples, n_features)
+
+        Returns
+        -------
+        numpy.ndarray of shape (n_samples, n_classes)
+
+        Raises
+        ------
+        RuntimeError
+            Called before fit or partial_fit.
+        TypeError
+            The last step has no predict_proba method.
+        """
         self._check_fitted()
         name, final = self.steps[-1]
         if not hasattr(final, "predict_proba"):
@@ -379,10 +397,19 @@ class Pipeline(Transformer):
         return final.predict_proba(self._transform_intermediate(X))
 
     def score(self, X, y):
+        """Accuracy of predict(X) against y.
+
+        Returns
+        -------
+        float
+        """
         return accuracy(y, self.predict(X))
 
     @property
     def is_ready(self):
+        """True when the pipeline can predict: it has been fitted and, if the
+        last step reports it (is_fitted_), that step has a trained model.
+        With a buffered tree this stays False until the first retrain."""
         if not self._is_fitted:
             return False
         return bool(getattr(self.steps[-1][1], "is_fitted_", True))

@@ -1,3 +1,26 @@
+"""
+bench_stream.py
+Benchmarks for NumCompute-Stream, run from the repository root:
+
+    python benchmark/bench_stream.py            # full run (about a minute)
+    python benchmark/bench_stream.py --quick    # small sizes, a few seconds
+
+Part A, loop vs vectorised: every vectorised component is timed against a
+pure-Python loop version (stream_baselines.py) on identical seeded data,
+after checking that both give the same answer: best-split search, a whole
+tree fit, tree prediction, a streaming confusion matrix and a streaming
+histogram.
+
+Part B, buffer_size: the demo stream (demo/data/stream_data.csv, 12 000
+rows with concept drift) is replayed in chunks of 100 rows through
+Imputer -> StandardScaler -> DecisionTreeClassifier for several buffer_size
+values, measuring prequential accuracy, number of retrains, retraining time
+and memory.
+
+Results go to benchmark/results/stream_benchmark_*.csv / .md and two PNG
+charts. Exit status is 0 only if every loop/vectorised pair agreed.
+"""
+
 import argparse
 import csv
 import os
@@ -33,6 +56,10 @@ DATA = os.path.join(_ROOT, "demo", "data", "stream_data.csv")
 
 @contextmanager
 def loop_split_search():
+    """
+    Temporarily make the tree use the pure-Python split search, so a whole
+    fit can be timed with loops versus with vectorised NumPy.
+    """
     original = tree_module.best_split
 
     def loop_version(X, y, n_classes, criterion="gini", features=None, min_samples_leaf=1):
@@ -46,6 +73,14 @@ def loop_split_search():
 
 
 def part_a(sizes, repeat, seed):
+    """
+    Loop vs vectorised comparisons.
+
+    Returns
+    -------
+    list of dict
+        Rows in the format of `harness.compare`.
+    """
     rows = []
     rng = np.random.default_rng(seed)
     for n in sizes["split"]:
@@ -122,6 +157,7 @@ def part_a(sizes, repeat, seed):
 
 
 def make_pipeline(buffer_size, max_depth=6):
+    """Imputer -> StandardScaler -> buffered tree."""
     return Pipeline([
         ("impute", Imputer(strategy="mean")),
         ("scale", StandardScaler()),
@@ -130,6 +166,14 @@ def make_pipeline(buffer_size, max_depth=6):
 
 
 def part_b(buffer_sizes, chunk_size=100):
+    """
+    Replay the demo stream for every buffer_size.
+
+    Returns
+    -------
+    (list of dict, dict)
+        One summary row per buffer_size, and the StreamTrainer of each.
+    """
     if not os.path.exists(DATA):
         X, y, _ = make_stream_data.generate()
         make_stream_data.write_csv(DATA, X, y)
@@ -157,6 +201,7 @@ def part_b(buffer_sizes, chunk_size=100):
 
 
 def write_rows_csv(rows, path):
+    """Write a list of dicts (header and every row) to a CSV file."""
     with open(path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -164,6 +209,7 @@ def write_rows_csv(rows, path):
 
 
 def markdown_table(rows):
+    """Render a list of dicts as a Markdown table."""
     keys = list(rows[0])
     lines = ["| " + " | ".join(keys) + " |", "|" + "---|" * len(keys)]
     lines += ["| " + " | ".join(str(r[k]) for k in keys) + " |" for r in rows]
@@ -171,6 +217,7 @@ def markdown_table(rows):
 
 
 def main(argv=None):
+    """Command-line entry point; see the module docstring."""
     parser = argparse.ArgumentParser(description="NumCompute-Stream benchmarks")
     parser.add_argument("--quick", action="store_true", help="small sizes")
     parser.add_argument("--repeat", type=int, default=5, help="timed repeats per case")
